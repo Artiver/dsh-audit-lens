@@ -1,13 +1,13 @@
 # AuditLens (审计透镜) — `dsh-audit-lens`
 
-Static code audit for DeepSeek Harness `0.3.0-rc.1`: a rule engine that scans the workspace (or a file, a directory, this session's changes, or the lines a git diff adds), live progress with cancel, triage that survives restarts, audit skill suggestions and Markdown / SARIF 2.1.0 / HTML reports.
+Static code audit for DeepSeek Harness `0.3.0-rc.1`: a rule engine that scans the workspace (or a file, a directory, this session's changes, or the lines a git diff adds), live progress with cancel, triage that survives restarts, audit skill suggestions and Markdown / SARIF 2.1.0 / HTML reports — all in a dedicated **AuditLens** tab, outside the conversation.
 
 **Scanner for breadth, model for depth, plugin for orchestration.**
 
 ## Install
 
 ```
-Plugins → Add plugin → /mnt/c/Users/Admin/Documents/Github/CodeAudit/dsh-audit-lens
+Plugins → Add plugin → /mnt/c/Users/Admin/Documents/Github/dsh-audit-lens
 ```
 
 or ask the agent to run `plugin_manager` `install_bundle` with that directory.
@@ -21,14 +21,19 @@ or ask the agent to run `plugin_manager` `install_bundle` with that directory.
 | `/audit-changed`, `/audit-report [md\|sarif\|html]`, `/audit-status` | Session changes, export, progress |
 | `/audit-mode readonly` / `off` | Block write/edit/apply_patch/shell tools for this session |
 | `/audit-trust-skills on\|off` | Trust (or stop trusting) `.audit-lens/skills` in this repository |
-| Composer dock · header button · Settings → AuditLens | Live progress, run audit, rule packs and thresholds |
+| AuditLens tab (sidebar row · session-header shield) | Run the audit by scope, live progress with cancel, findings filtered by severity and status, triage, report export |
+| Settings → AuditLens | Rule packs, thresholds, concurrency, external scanner, audit skills |
 
 Tools: `audit_scan`, `audit_findings`, `audit_triage`, `audit_report`, `audit_rules`.
+
+The tab is the whole workbench. A scan started from it posts to `/audit-lens/api/run`
+and never appends a command or tool row to the conversation; Tool calls made by
+the model stay a one-glance summary card that links into the tab.
 
 ## Layout
 
 ```
-index.js, client.js      Host and Client halves
+index.js, client.js      Host and Client halves (client: the AuditLens tab, tool cards, header action, settings)
 src/rules/*.js           Rule packs: secrets, injection, deserialization, web, crypto, path, config (+ optional supply-chain)
 src/scan.js              Enumerate → read → match → fingerprint → dedupe → suppress
 src/service.js           The single implementation behind tools, commands and HTTP routes

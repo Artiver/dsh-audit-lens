@@ -2,6 +2,7 @@
 // an authenticated owner Peer; bodies and responses are size-capped; SSE
 // subscriptions clean up when the socket closes.
 import { qs, truncate } from './util.js'
+import { newScanId } from './progress.js'
 
 const PREFIX = '/audit-lens/api'
 const MAX_BODY = 16 * 1024
@@ -84,6 +85,51 @@ export function registerRoutes(ctx, service) {
         if (!session) return json(res, 400, { error: 'missing session' })
         const active = service.bus.activeFor(session)
         return json(res, 200, { active: active ? service.bus.snapshotOf(active) : null })
+      }
+      if (route === '/run' && method === 'POST') {
+        // The panel's own entry point: it starts the same service method as the
+        // tools and /audit, but returns as soon as the scan is on the progress
+        // bus, so a UI run never appends a command or tool row to the Session.
+        if (!session) return json(res, 400, { error: 'missing session' })
+        const body = await readJson(req, 4096)
+        const scope = typeof body.scope === 'string' ? body.scope : 'workspace'
+        if (!['workspace', 'changed', 'git-diff'].includes(scope)) {
+          return json(res, 400, { error: 'bad-scope', message: `scope "${scope}" cannot be started from the panel` })
+        }
+        if (service.bus.activeFor(session)) {
+          return json(res, 409, { error: 'scan-running', message: 'A scan is already running for this session.' })
+        }
+        const cwd = await cwdFor(session)
+        const agent = ctx.get('agents')?.get?.(session) ?? { id: session }
+        const scanId = newScanId()
+        let failure
+        let settled = false
+        void service.run({
+          agent,
+          cwd,
+          scope,
+          scanId,
+          path: typeof body.path === 'string' ? body.path : undefined,
+          base: typeof body.base === 'string' ? body.base : undefined,
+          rules: Array.isArray(body.rules) ? body.rules.filter(rule => typeof rule === 'string') : undefined,
+          // A UI run never launches the external binary: that needs the explicit
+          // approval the tool path asks for.
+          external: false,
+          trigger: 'ui',
+        }).catch((error) => { failure = error }).finally(() => { settled = true })
+        // Wait until the scan registers on the progress bus (usually the next
+        // tick) so the response names a scan whose stream is already live.
+        let started = false
+        for (let i = 0; i < 150; i++) {
+          if (service.bus.active.has(scanId)) { started = true; break }
+          if (settled) break
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        if (failure && !started) {
+          const message = failure instanceof Error ? failure.message : String(failure)
+          return json(res, 500, { error: failure?.code ?? 'AUDIT_RUN_FAILED', message: truncate(message, 400) })
+        }
+        return json(res, 202, { scanId, scope })
       }
       if (route === '/findings' && method === 'GET') {
         if (!session) return json(res, 400, { error: 'missing session' })

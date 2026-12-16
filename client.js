@@ -1,13 +1,17 @@
-// Client half of AuditLens: tool cards, composer dock, header action and a
-// settings page. Pure React via the browser module table; theme tokens only.
+// Client half of AuditLens: the AuditLens tab (a keyed `main` panel plus its
+// sidebar row), compact tool cards, a header shortcut and a settings page.
+// Pure React via the browser module table; theme tokens only.
 window.__ModuleLoader__.load({
   id: 'dsh-audit-lens',
   factory(require) {
     const React = require('react')
-    const { createElement: h, useState, useEffect, useRef, useCallback, useMemo } = React
+    const { createElement: h, useState, useEffect, useRef, useCallback } = React
     const NS = 'audit-lens'
     const API = '/audit-lens/api'
     const SEVS = ['critical', 'high', 'medium', 'low', 'info']
+    const PAGE_SIZE = 100
+    // The sidebar row id and the keyed `main` panel it selects share one id.
+    const PANEL_ID = 'audit-lens'
 
     const DICTS = {
       en: {
@@ -46,6 +50,8 @@ window.__ModuleLoader__.load({
         'triage.open': 'Reopen',
         'triage.notePlaceholder': 'Why is this a false positive? (mitigation)',
         'triage.expiryPlaceholder': 'Expiry date (YYYY-MM-DD)',
+        'triage.noteRequired': 'A false positive needs a note of at least 8 characters naming the mitigation.',
+        'triage.expiryRequired': 'Accepting risk needs a future expiry date.',
         'triage.submit': 'Save',
         'triage.cancel': 'Cancel',
         'triage.error': 'Could not save: {message}',
@@ -61,6 +67,29 @@ window.__ModuleLoader__.load({
         'header.run': 'Run audit',
         'header.tooltip': 'Scan the workspace for security findings',
         'header.running': 'Audit running',
+        'header.open': 'AuditLens',
+        'panel.subtitle': 'Static audit of the current workspace: rule packs, live progress, triage and reports.',
+        'panel.run': 'Run audit',
+        'panel.starting': 'Starting…',
+        'panel.scope': 'Scope',
+        'panel.scope.workspace': 'Whole workspace',
+        'panel.scope.changed': 'Session changes',
+        'panel.filter.severity': 'Severity',
+        'panel.filter.status': 'Status',
+        'panel.filter.all': 'All',
+        'panel.loading': 'Loading findings…',
+        'panel.empty': 'No audit has run in this workspace yet. Run one to scan it.',
+        'panel.noSession': 'Open a session to audit its workspace.',
+        'panel.report': 'Export Markdown',
+        'panel.open': 'Open AuditLens',
+        'panel.refresh': 'Refresh',
+        'panel.filteredEmpty': 'No findings match these filters.',
+        'panel.runError': 'Could not start the audit: {message}',
+        'panel.reportError': 'Report failed: {message}',
+        'panel.allReviewed': 'All reviewed',
+        'panel.range': '{from}–{to} of {total}',
+        'panel.prev': 'Previous page',
+        'card.openPanel': 'Open AuditLens',
         'report.title': 'Audit report',
         'report.written': '{format} report · {bytes}',
         'report.open': 'Open report',
@@ -98,7 +127,6 @@ window.__ModuleLoader__.load({
         'card.more': 'More details',
         'card.nextPage': 'Next page',
         'report.generating': 'Writing report…',
-        'report.inline': 'Report not written: {reason}',
         'settings.loading': 'Loading settings…',
         'punct.colon': ': ', 'punct.dot': ' · ',
         'pack.secrets': 'Secrets', 'pack.injection': 'Injection', 'pack.deserialization': 'Deserialization', 'pack.web': 'Web', 'pack.crypto': 'Crypto', 'pack.path': 'Path', 'pack.config': 'Config', 'pack.supply-chain': 'Supply chain',
@@ -139,6 +167,8 @@ window.__ModuleLoader__.load({
         'triage.open': '重新打开',
         'triage.notePlaceholder': '为什么是误报？（缓解措施）',
         'triage.expiryPlaceholder': '到期日期（YYYY-MM-DD）',
+        'triage.noteRequired': '标记为误报需要至少 8 个字符的说明，指出缓解措施。',
+        'triage.expiryRequired': '接受风险需要填写一个未来的到期日期。',
         'triage.submit': '保存',
         'triage.cancel': '取消',
         'triage.error': '保存失败：{message}',
@@ -154,6 +184,29 @@ window.__ModuleLoader__.load({
         'header.run': '运行审计',
         'header.tooltip': '扫描工作区中的安全风险',
         'header.running': '审计进行中',
+        'header.open': '审计透镜',
+        'panel.subtitle': '当前工作区的静态审计：规则包、实时进度、复核与报告。',
+        'panel.run': '运行审计',
+        'panel.starting': '准备中…',
+        'panel.scope': '范围',
+        'panel.scope.workspace': '整个工作区',
+        'panel.scope.changed': '本会话改动',
+        'panel.filter.severity': '严重度',
+        'panel.filter.status': '状态',
+        'panel.filter.all': '全部',
+        'panel.loading': '正在加载发现…',
+        'panel.empty': '这个工作区还没有审计记录，运行一次开始扫描。',
+        'panel.noSession': '先打开一个会话，再审计它的工作区。',
+        'panel.report': '导出 Markdown',
+        'panel.open': '打开审计透镜',
+        'panel.refresh': '刷新',
+        'panel.filteredEmpty': '没有符合筛选条件的发现。',
+        'panel.runError': '无法开始审计：{message}',
+        'panel.reportError': '报告生成失败：{message}',
+        'panel.allReviewed': '已全部复核',
+        'panel.range': '{from}–{to} / {total}',
+        'panel.prev': '上一页',
+        'card.openPanel': '在审计透镜中查看',
         'report.title': '审计报告',
         'report.written': '{format} 报告 · {bytes}',
         'report.open': '打开报告',
@@ -191,7 +244,6 @@ window.__ModuleLoader__.load({
         'card.more': '更多详情',
         'card.nextPage': '下一页',
         'report.generating': '正在生成报告…',
-        'report.inline': '报告未写入：{reason}',
         'settings.loading': '正在加载设置…',
         'punct.colon': '：', 'punct.dot': ' · ',
         'pack.secrets': '密钥泄露', 'pack.injection': '注入', 'pack.deserialization': '反序列化', 'pack.web': 'Web', 'pack.crypto': '加密', 'pack.path': '路径', 'pack.config': '配置', 'pack.supply-chain': '供应链',
@@ -261,6 +313,7 @@ window.__ModuleLoader__.load({
 .al-btn{appearance:none;border:1px solid var(--al-bd2);background:var(--al-bg2);color:var(--al-fg);border-radius:7px;padding:3px 10px;font-size:12px;cursor:pointer;line-height:1.4}
 .al-btn:hover{border-color:var(--al-brand)}
 .al-btn:disabled{opacity:.5;cursor:default}
+.al-btn:focus-visible,.al-btn.link:focus-visible,.al-headerbtn:focus-visible{outline:2px solid var(--al-brand);outline-offset:2px}
 .al-btn.primary{background:color-mix(in srgb,var(--al-brand) 16%,transparent);color:var(--al-brand);border-color:color-mix(in srgb,var(--al-brand) 45%,transparent);font-weight:600}
 .al-btn.link{border:0;background:none;color:var(--al-brand);padding:0 4px}
 .al-btn.icon{display:inline-flex;align-items:center;gap:5px;padding:4px 8px}
@@ -275,6 +328,19 @@ window.__ModuleLoader__.load({
 .al-error{color:var(--al-err);font-size:12px}
 .al-dock{display:flex;align-items:center;gap:10px;padding:6px 12px;border:1px solid var(--al-bd);border-radius:10px;background:var(--al-bg);font-size:13px;flex-wrap:wrap}
 .al-dock .al-bar{flex:1;min-width:120px}
+.al-page{display:flex;flex-direction:column;align-items:center;gap:16px;height:100%;overflow-y:auto;box-sizing:border-box;padding:24px clamp(20px,4vw,40px) 40px;color:var(--al-fg)}
+.al-page>*{width:100%;max-width:960px;flex:none}
+.al-page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.al-page-title{margin:0;font-size:18px;font-weight:650;line-height:1.3}
+.al-page-sub{margin:4px 0 0;font-size:12.5px}
+.al-page-note{padding:28px 0;color:var(--al-fg2);font-size:13px}
+.al-page-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.al-filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.al-filters .al-select{flex:none;text-transform:capitalize}
+.al-page-stack{display:flex;flex-direction:column;gap:16px}
+.al-list{display:flex;flex-direction:column;border:1px solid var(--al-bd);border-radius:10px;background:var(--al-bg);padding:2px 12px}
+.al-list-empty{padding:18px 0;color:var(--al-fg2);font-size:13px}
+.al-list-foot{display:flex;align-items:center;gap:8px;padding:8px 0}
 .al-settings{display:flex;flex-direction:column;gap:18px;max-width:640px}
 .al-field{display:flex;flex-direction:column;gap:6px}
 .al-field>label{font-weight:600}
@@ -299,11 +365,17 @@ window.__ModuleLoader__.load({
     // ── shared stream hook ──────────────────────────────────────────────────
     const SSE_EVENTS = ['scan.started', 'scan.progress', 'scan.cancelling', 'scan.completed', 'scan.failed', 'scan.cancelled']
 
-    function useAuditStream(sessionId) {
+    function useAuditStream(sessionId, enabled = true) {
       const [state, setState] = useState({ loading: true })
       const seq = useRef(-1)
       useEffect(() => {
-        if (!sessionId) return undefined
+        if (!sessionId) {
+          // No selected Session: drop the previous one's status instead of
+          // showing it as if it belonged to this view.
+          setState({ loading: false })
+          return undefined
+        }
+        if (!enabled) return undefined
         let alive = true
         seq.current = -1
         let pollTimer
@@ -348,12 +420,36 @@ window.__ModuleLoader__.load({
           }
         } else poll()
         return () => { alive = false; clearTimeout(pollTimer); es?.close() }
-      }, [sessionId])
+      }, [sessionId, enabled])
       const cancel = useCallback(async (scanId) => {
         try { await post('/cancel', { scanId }); return true } catch { return false }
       }, [])
       const refresh = useCallback(() => { api(`/status?session=${encodeURIComponent(sessionId)}`).then((s) => setState((prev) => ({ ...prev, loading: false, error: undefined, ...s }))).catch(() => {}) }, [sessionId])
       return { state, cancel, refresh }
+    }
+
+    // ── the tab's Session source ────────────────────────────────────────────
+    // A global main panel carries no Session binding, so it follows the main
+    // view's current Session through the Session scope's published binding.
+    function useSessionKey(source) {
+      const read = () => {
+        const binding = source?.getSnapshot?.()
+        return binding && binding.key ? binding.key : undefined
+      }
+      const [key, setKey] = useState(read)
+      useEffect(() => {
+        if (!source || typeof source.subscribe !== 'function') return undefined
+        const update = () => setKey(read())
+        update()
+        return source.subscribe(update)
+      }, [source])
+      return key
+    }
+
+    function fileAddress(sessionId, absolutePath) {
+      const normalized = String(absolutePath ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+      const encoded = normalized.split('/').map((segment) => encodeURIComponent(segment).replace(/%3A/gi, ':')).join('/')
+      return `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${encoded}`
     }
 
     // ── progress view (shared by card and dock) ─────────────────────────────
@@ -396,7 +492,7 @@ window.__ModuleLoader__.load({
     }
 
     // ── triage controls ─────────────────────────────────────────────────────
-    function TriageControls({ finding, onDone, t }) {
+    function TriageControls({ finding, onDone, sessionId, t }) {
       const [open, setOpen] = useState(false)
       const [status, setStatus] = useState('confirmed')
       const [note, setNote] = useState('')
@@ -405,21 +501,24 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const id = useRef(`al-${Math.random().toString(36).slice(2, 8)}`)
       const submit = async () => {
+        if (busy) return
         setBusy(true); setError('')
         try {
-          const r = await post('/triage', { fingerprint: finding.fingerprint, status, note: note || undefined, expiresAt: expiresAt || undefined })
+          const r = await post(`/triage${sessionId ? `?session=${encodeURIComponent(sessionId)}` : ''}`, { fingerprint: finding.fingerprint, status, note: note || undefined, expiresAt: expiresAt || undefined })
           setOpen(false); setNote(''); setExpiresAt(''); setStatus('confirmed')
           onDone?.(r)
         } catch (e) { setError(interpolate(t('triage.error'), { message: e.message })) }
         setBusy(false)
       }
-      const onKey = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() } }
+      const noteOk = status !== 'false_positive' || note.trim().length >= 8
+      const expiryOk = status !== 'accepted' || (expiresAt !== '' && Date.parse(expiresAt) > Date.now())
+      const canSubmit = noteOk && expiryOk && !busy
       if (!open) {
         return h('div', { className: 'al-row', style: { gap: 6 } },
           finding.status && finding.status !== 'open' ? h('span', { className: 'al-chip idle' }, t('status.' + finding.status)) : null,
           h('button', { type: 'button', className: 'al-btn link', onClick: () => setOpen(true), 'aria-expanded': false }, t('triage.label') + '…'))
       }
-      return h('div', { className: 'al-card', style: { padding: 8, gap: 6 }, onKeyUp: onKey },
+      return h('div', { className: 'al-card', style: { padding: 8, gap: 6 } },
         h('div', { className: 'al-row' },
           h('label', { className: 'al-small al-muted', htmlFor: `${id.current}-status` }, t('triage.label')),
           h('select', { id: `${id.current}-status`, className: 'al-select', value: status, onChange: (e) => setStatus(e.target.value) },
@@ -427,14 +526,21 @@ window.__ModuleLoader__.load({
             h('option', { value: 'false_positive' }, t('triage.false_positive')),
             h('option', { value: 'accepted' }, t('triage.accepted')),
             h('option', { value: 'open' }, t('triage.open'))),
-          status === 'accepted' ? h('input', { id: `${id.current}-exp`, className: 'al-input', type: 'date', 'aria-label': t('triage.expiryPlaceholder'), value: expiresAt, onChange: (e) => setExpiresAt(e.target.value) }) : null,
-          h('button', { type: 'button', className: 'al-btn primary', disabled: busy, onClick: submit }, t('triage.submit')),
+          status === 'accepted' ? h('input', { id: `${id.current}-exp`, className: 'al-input', type: 'date', min: new Date(Date.now() + 86400000).toISOString().slice(0, 10), 'aria-label': t('triage.expiryPlaceholder'), value: expiresAt, onChange: (e) => setExpiresAt(e.target.value) }) : null,
+          h('button', { type: 'button', className: 'al-btn primary', disabled: !canSubmit, onClick: submit }, t('triage.submit')),
           h('button', { type: 'button', className: 'al-btn', onClick: () => setOpen(false) }, t('triage.cancel'))),
-        status !== 'open' ? h('input', { id: `${id.current}-note`, className: 'al-input', placeholder: t('triage.notePlaceholder'), 'aria-label': t('triage.notePlaceholder'), value: note, onChange: (e) => setNote(e.target.value) }) : null,
+        status !== 'open' ? h('input', {
+          id: `${id.current}-note`, className: 'al-input', placeholder: t('triage.notePlaceholder'), 'aria-label': t('triage.notePlaceholder'),
+          value: note, onChange: (e) => setNote(e.target.value),
+          // Enter submits from the note only; Cancel and the selects must not submit.
+          onKeyDown: (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (canSubmit) submit() } },
+        }) : null,
+        status === 'false_positive' && !noteOk ? h('div', { className: 'al-small al-muted' }, t('triage.noteRequired')) : null,
+        status === 'accepted' && !expiryOk ? h('div', { className: 'al-small al-muted' }, t('triage.expiryRequired')) : null,
         error ? h('div', { className: 'al-error', role: 'alert' }, error) : null)
     }
 
-    function FindingRow({ f, openFile, cwd, t, showTriage, onTriage }) {
+    function FindingRow({ f, openFile, cwd, t, showTriage, onTriage, sessionId }) {
       const [expanded, setExpanded] = useState(false)
       const loc = `${f.file}:${f.line}`
       return h('div', { className: 'al-finding', 'data-al-finding': f.fingerprint },
@@ -443,85 +549,258 @@ window.__ModuleLoader__.load({
           h('div', { className: 'al-row', style: { gap: 6 } },
             h('span', { className: `al-chip ${sevClass(f.severity)}` }, t('sev.' + f.severity)),
             h('span', { className: 'al-small al-muted' }, f.ruleId),
-            f.cwe ? h('span', { className: 'al-small al-muted' }, f.cwe) : null),
+            f.cwe ? h('span', { className: 'al-small al-muted' }, Array.isArray(f.cwe) ? f.cwe.join(', ') : String(f.cwe)) : null),
           h('div', { className: 'al-ellipsis', title: f.message }, f.message),
           openFile ? h('button', { type: 'button', className: 'al-btn link al-loc', title: t('card.locate'), onClick: () => openFile(joinPath(cwd, f.file), { line: f.line }) }, loc) : h('span', { className: 'al-loc al-muted' }, loc),
           expanded && f.snippet ? h('pre', { className: 'al-snippet' }, f.snippet) : null,
           expanded && f.remediation ? h('div', { className: 'al-small' }, f.remediation) : null,
-          showTriage ? h(TriageControls, { finding: f, onDone: onTriage, t }) : null),
+          showTriage ? h(TriageControls, { finding: f, onDone: onTriage, sessionId, t }) : null),
         h('button', { type: 'button', className: 'al-btn', onClick: () => setExpanded((v) => !v), 'aria-expanded': expanded, 'aria-label': expanded ? t('card.showLess') : t('card.more') }, expanded ? '▴' : '▾'))
     }
 
-    // ── tool cards ──────────────────────────────────────────────────────────
-    function AuditScanCard(props) {
-      const { phase, block, openFile, cwd, sessionId, t } = props
+    // ── the audit tab ───────────────────────────────────────────────────────
+    // The workbench lives in its own main panel: runs, progress, findings,
+    // triage and report export never add anything to the Session's transcript.
+    function AuditLensPage({ sessionSource, openInSidebar, t }) {
+      const sessionId = useSessionKey(sessionSource)
       const { state, cancel, refresh } = useAuditStream(sessionId)
-      const meta = phase === 'result' ? block.meta : undefined
-      const [rows, setRows] = useState(null)
+      const [severity, setSeverity] = useState('all')
+      const [statusFilter, setStatusFilter] = useState('all')
+      const [scope, setScope] = useState('workspace')
       const [page, setPage] = useState(null)
-      const [report, setReport] = useState({ busy: false, path: '', error: '' })
-      const loadPage = async (cursor) => {
-        if (!meta?.scanId) return
+      // Cursor trail: '/findings' pages forward only, so keeping the walked
+      // cursors makes "previous page" reachable.
+      const [cursor, setCursor] = useState(null)
+      const [trail, setTrail] = useState([])
+      const [loading, setLoading] = useState(false)
+      const [starting, setStarting] = useState(false)
+      const [runError, setRunError] = useState('')
+      const [report, setReport] = useState({ busy: false, path: '', error: '', inline: '' })
+      const active = state.active
+      const last = state.last
+      const cwd = state.cwd
+      const lastScanId = last?.scanId
+      const triage = state.triage ?? {}
+      const reviewed = (triage.confirmed ?? 0) + (triage.false_positive ?? 0) + (triage.accepted ?? 0)
+      const reviewTotal = (triage.total ?? 0) - (triage.fixed ?? 0)
+      // Only the newest request may publish: a page fetched before /status
+      // resolved must not overwrite the scan-scoped answer that replaced it.
+      const loadSeq = useRef(0)
+
+      const load = useCallback(async () => {
+        if (!sessionId) return
+        const token = ++loadSeq.current
+        setLoading(true)
         try {
-          const p = await api(`/findings?session=${encodeURIComponent(sessionId)}&scan=${encodeURIComponent(meta.scanId)}&limit=100&floor=info${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`)
-          setPage(p)
-          setRows(p.items)
-        } catch (e) { setPage({ items: [], total: 0, error: e.message }) }
+          const params = new URLSearchParams({ session: sessionId, limit: String(PAGE_SIZE), floor: 'info' })
+          // The tab reports one run: keep the list scoped to the scan the status
+          // card counts, so both numbers agree.
+          if (lastScanId) params.set('scan', lastScanId)
+          if (severity !== 'all') params.set('severity', severity)
+          if (statusFilter !== 'all') params.set('status', statusFilter)
+          if (cursor) params.set('cursor', cursor)
+          const next = await api(`/findings?${params.toString()}`)
+          if (token === loadSeq.current) setPage(next)
+        } catch (error) {
+          if (token === loadSeq.current) setPage({ items: [], total: 0, error: String(error?.message ?? error) })
+        }
+        if (token === loadSeq.current) setLoading(false)
+      }, [sessionId, lastScanId, severity, statusFilter, cursor])
+
+      useEffect(() => { void load() }, [load, lastScanId])
+      // A new scan or Session restarts the list at its first page.
+      useEffect(() => { setTrail([]); setCursor(null) }, [lastScanId, sessionId])
+      const prevPage = () => {
+        if (trail.length === 0) return
+        setCursor(trail[trail.length - 1])
+        setTrail(trail.slice(0, -1))
       }
+      const nextPage = () => {
+        if (!page?.nextCursor) return
+        setTrail([...trail, cursor])
+        setCursor(page.nextCursor)
+      }
+      useEffect(() => {
+        if (!starting) return undefined
+        if (active) { setStarting(false); return undefined }
+        const timer = setTimeout(() => setStarting(false), 6000)
+        return () => clearTimeout(timer)
+      }, [starting, active])
+      useEffect(() => {
+        if (!starting) return undefined
+        // Covers a stream that connected after the first frame of its own run.
+        const timer = setInterval(() => refresh(), 1200)
+        return () => clearInterval(timer)
+      }, [starting, refresh])
+
+      const run = async () => {
+        if (!sessionId || starting) return
+        setStarting(true)
+        setRunError('')
+        try {
+          await post('/run', { scope })
+          refresh()
+        } catch (error) {
+          setStarting(false)
+          setRunError(interpolate(t('panel.runError'), { message: String(error?.message ?? error) }))
+        }
+      }
+
+      const makeReport = async () => {
+        if (!lastScanId) return
+        setReport({ busy: true, path: '', error: '', inline: '' })
+        try {
+          const r = await post('/report', { scanId: lastScanId, format: 'markdown' })
+          setReport({ busy: false, path: r?.path ?? '', error: r?.written ? '' : (r?.reason ?? ''), inline: r?.inline ?? '' })
+        } catch (error) {
+          setReport({ busy: false, path: '', error: String(error?.message ?? error), inline: '' })
+        }
+      }
+
       const patchRow = (r) => {
-        const u = r?.updated
-        if (!u) { refresh(); return }
-        setRows((prev) => (prev ?? (meta?.top ?? [])).map((f) => (f.fingerprint === u.fingerprint ? { ...f, ...u } : f)))
+        const updated = r?.updated
+        if (updated) setPage((prev) => (prev ? { ...prev, items: prev.items.map((f) => (f.fingerprint === updated.fingerprint ? { ...f, ...updated } : f)) } : prev))
         refresh()
       }
-      const makeReport = async (format) => {
-        setReport({ busy: true, path: '', error: '' })
-        try {
-          const r = await post('/report', { scanId: meta.scanId, format })
-          setReport({ busy: false, path: r?.path ?? '', error: r?.written ? '' : (r?.reason ?? ''), inline: r?.written ? undefined : r?.inline })
-        } catch (e) { setReport({ busy: false, path: '', error: e.message }) }
-      }
+
+      const canOpen = Boolean(sessionId) && typeof openInSidebar === 'function'
+      const openFile = canOpen ? (path, options) => { openInSidebar(sessionId, cwd, path, options?.line) } : undefined
+      const statusTitle = !last ? '' : last.status === 'failed' ? t('scan.failed') : last.status === 'cancelled' ? t('scan.cancelled') : last.status === 'partial' ? t('scan.partial') : t('scan.completed')
+      const empty = !state.loading && !active && !last && !state.error
+
+      const head = h('header', { className: 'al-page-head' },
+        h('div', null,
+          h('h2', { className: 'al-page-title' }, t('app.name')),
+          h('p', { className: 'al-page-sub al-muted' }, t('panel.subtitle')),
+          cwd ? h('p', { className: 'al-page-sub al-muted al-loc', title: cwd }, cwd) : null),
+        h('div', { className: 'al-page-actions' },
+          h('label', { className: 'al-small al-muted', htmlFor: 'al-scope' }, t('panel.scope')),
+          h('select', { id: 'al-scope', className: 'al-select', value: scope, disabled: Boolean(active) || starting, onChange: (e) => setScope(e.target.value) },
+            h('option', { value: 'workspace' }, t('panel.scope.workspace')),
+            h('option', { value: 'changed' }, t('panel.scope.changed'))),
+          active
+            ? h(CancelButton, { active, cancel, t })
+            : h('button', { type: 'button', className: 'al-btn primary', disabled: starting || !sessionId || state.loading, onClick: run }, starting ? t('panel.starting') : t('panel.run')),
+          h('button', { type: 'button', className: 'al-btn', disabled: report.busy || !lastScanId || !sessionId, onClick: makeReport }, report.busy ? t('report.generating') : t('panel.report'))))
+
+      if (!sessionId) return h('div', { className: 'al-root al-page' }, h(Styles), head, h('div', { className: 'al-page-note' }, t('panel.noSession')))
+
+      const status = state.error
+        ? null
+        : state.loading
+          ? h('section', { className: 'al-card' }, h('div', { className: 'al-muted al-small', role: 'status' }, t('dock.loading')))
+          : empty
+            ? h('section', { className: 'al-card' }, h('div', { className: 'al-muted al-small' }, t('panel.empty')))
+            : h('section', { className: 'al-card' },
+            h('div', { className: 'al-row between' },
+              h('div', { className: 'al-row', style: { gap: 8, minWidth: 0 } },
+                h('span', { className: `al-dot${active ? ' pulse' : ''}`, 'aria-hidden': 'true' }),
+                h('strong', null, active ? t('scan.running') : statusTitle),
+                last && !active
+                  ? h('span', { className: 'al-small al-muted', role: 'status' }, interpolate(t('dock.last'), { time: fmtTime(last.endedAt), files: last.files ?? 0, critical: last.counts?.critical ?? 0, high: last.counts?.high ?? 0 }))
+                  : null,
+                last
+                  ? (reviewTotal > 0
+                      ? h('span', { className: `al-chip ${reviewed >= reviewTotal ? 'ok' : 'idle'}` }, interpolate(t('dock.review'), { done: reviewed, total: reviewTotal }))
+                      : (triage.total ?? 0) > 0 ? h('span', { className: 'al-chip ok' }, t('panel.allReviewed')) : null)
+                  : null),
+              h('div', { className: 'al-row', style: { gap: 6 } },
+                state.strict ? h('span', { className: 'al-chip warn' }, t('dock.readonly')) : null,
+                state.degraded ? h('span', { className: 'al-chip warn', title: t('dock.degraded') }, t('dock.degradedShort')) : null,
+                last ? h(Counts, { counts: last.counts, t }) : null)),
+            active ? h(ProgressView, { active, t }) : null)
+
+      const severityOptions = [['all', t('panel.filter.all')]].concat(SEVS.map((s) => [s, t('sev.' + s)]))
+      const statusOptions = [
+        ['all', t('panel.filter.all')], ['open', t('status.open')], ['confirmed', t('status.confirmed')],
+        ['false_positive', t('status.false_positive')], ['accepted', t('status.accepted')], ['fixed', t('status.fixed')],
+      ]
+      const noRows = page && page.items.length === 0 && !page.error
+
+      return h('div', { className: 'al-root al-page' }, h(Styles), head,
+        state.error ? h('div', { className: 'al-error al-small', role: 'alert' }, interpolate(t('dock.error'), { message: state.error })) : null,
+        runError ? h('div', { className: 'al-error al-small', role: 'alert' }, runError) : null,
+        status,
+        report.error ? h('div', { className: 'al-error al-small', role: 'alert' }, interpolate(t('panel.reportError'), { message: report.error })) : null,
+        report.path
+          ? h('div', { className: 'al-row al-small' },
+              h('span', { className: 'al-muted' }, t('report.title')),
+              openFile
+                ? h('button', { type: 'button', className: 'al-btn link al-loc', title: t('report.open'), onClick: () => openFile(joinPath(cwd, report.path)) }, report.path)
+                : h('span', { className: 'al-loc' }, report.path))
+          : null,
+        report.inline ? h('details', { className: 'al-small' }, h('summary', null, t('report.inline')), h('pre', { className: 'al-snippet', style: { maxHeight: '18em' } }, report.inline)) : null,
+        empty || (state.error && !page) ? null : h('div', { className: 'al-page-stack' },
+          h('div', { className: 'al-filters' },
+            h('label', { className: 'al-small al-muted', htmlFor: 'al-severity' }, t('panel.filter.severity')),
+            h('select', { id: 'al-severity', className: 'al-select', value: severity, onChange: (e) => { setTrail([]); setCursor(null); setSeverity(e.target.value) } },
+              severityOptions.map(([value, label]) => h('option', { key: value, value }, label))),
+            h('label', { className: 'al-small al-muted', htmlFor: 'al-fstatus' }, t('panel.filter.status')),
+            h('select', { id: 'al-fstatus', className: 'al-select', value: statusFilter, onChange: (e) => { setTrail([]); setCursor(null); setStatusFilter(e.target.value) } },
+              statusOptions.map(([value, label]) => h('option', { key: value, value }, label))),
+            h('button', { type: 'button', className: 'al-btn link', disabled: loading, onClick: () => load() }, t('panel.refresh')),
+            page && page.items.length > 0
+              ? h('span', { className: 'al-small al-muted' }, interpolate(t('panel.range'), { from: trail.length * PAGE_SIZE + 1, to: trail.length * PAGE_SIZE + page.items.length, total: page.total ?? 0 }))
+              : null),
+          h('section', { className: 'al-list' },
+            loading && !page ? h('div', { className: 'al-list-empty' }, t('panel.loading')) : null,
+            page?.error ? h('div', { className: 'al-error al-small', role: 'alert' }, page.error) : null,
+            noRows ? h('div', { className: 'al-list-empty' }, severity === 'all' && statusFilter === 'all' ? t('scan.noFindings') : t('panel.filteredEmpty')) : null,
+            (page?.items ?? []).map((f) => h(FindingRow, { key: f.fingerprint, f, openFile, cwd, t, showTriage: true, onTriage: patchRow, sessionId })),
+            (trail.length > 0 || page?.nextCursor)
+              ? h('div', { className: 'al-list-foot' },
+                  trail.length > 0 ? h('button', { type: 'button', className: 'al-btn link', onClick: prevPage }, `‹ ${t('panel.prev')}`) : null,
+                  page?.nextCursor ? h('button', { type: 'button', className: 'al-btn link', onClick: nextPage }, `${t('card.nextPage')} ›`) : null)
+              : null)))
+    }
+
+    function AuditPanelIcon({ size }) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 36 36', 'aria-hidden': 'true', focusable: 'false' },
+        h('path', { d: 'M18 4.5 28.5 8.3V16c0 7.1-4.4 12.8-10.5 15.2C11.9 28.8 7.5 23.1 7.5 16V8.3Z', fill: 'currentColor' }),
+        h('circle', { cx: 16, cy: 15.5, r: 5.2, fill: 'none', stroke: 'var(--dsw-alias-bg-layer-2)', strokeWidth: 2.4 }))
+    }
+
+    // ── tool cards ──────────────────────────────────────────────────────────
+    // Cards stay a one-glance summary: the tab owns finding lists, triage and
+    // report export, so a Tool call never reshapes the conversation.
+    function AuditScanCard(props) {
+      const { phase, block, sessionId, t, openPanel } = props
+      // A finished card reads its own result; only a live call follows the stream.
+      const { state, cancel } = useAuditStream(sessionId, phase !== 'result')
+      const meta = phase === 'result' ? block.meta : undefined
+      const open = h('button', { type: 'button', className: 'al-btn primary', onClick: openPanel }, t('card.openPanel'))
       if (phase !== 'result') {
         const active = state.active
         return h('div', { className: 'al-root' }, h(Styles),
           h('div', { className: 'al-card' },
             h('div', { className: 'al-row between' }, h('strong', null, `${t('app.name')} · ${t('scan.running')}`),
               active ? h(CancelButton, { active, cancel, t }) : null),
-            active ? h(ProgressView, { active, t }) : h('div', { className: 'al-muted al-small', role: 'status' }, t('dock.loading'))))
+            active ? h(ProgressView, { active, t, compact: true }) : h('div', { className: 'al-muted al-small', role: 'status' }, t('dock.loading'))))
       }
       if (block.isError) {
         const text = (block.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n')
-        return h('div', { className: 'al-root' }, h(Styles), h('div', { className: 'al-card' }, h('div', { className: 'al-error', role: 'alert' }, text || (block.error?.reason ?? t('scan.failed')))))
+        return h('div', { className: 'al-root' }, h(Styles),
+          h('div', { className: 'al-card' },
+            h('div', { className: 'al-row between' }, h('div', { className: 'al-error', role: 'alert' }, text || (block.error?.reason ?? t('scan.failed'))), open)))
       }
       if (!meta || typeof meta !== 'object' || !meta.scanId) {
         const text = (block.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('\n')
-        return h('div', { className: 'al-root' }, h(Styles), h('div', { className: 'al-card' }, h('div', { className: 'al-small al-muted' }, t('card.noMeta')), text ? h('pre', { className: 'al-snippet', style: { maxHeight: '12em' } }, text) : null))
+        return h('div', { className: 'al-root' }, h(Styles),
+          h('div', { className: 'al-card' },
+            h('div', { className: 'al-row between' }, h('div', { className: 'al-small al-muted' }, t('card.noMeta')), open),
+            text ? h('pre', { className: 'al-snippet', style: { maxHeight: '12em' } }, text) : null))
       }
       const m = meta
       const title = m.status === 'failed' ? t('scan.failed') : m.status === 'partial' ? t('scan.partial') : m.status === 'cancelled' ? t('scan.cancelled') : t('scan.completed')
-      const list = rows ?? (m.top ?? [])
-      const expanded = rows !== null
-      const shown = expanded ? (page?.items.length ?? 0) : (m.top ?? []).length
       return h('div', { className: 'al-root' }, h(Styles),
         h('div', { className: 'al-card' },
           h('div', { className: 'al-row between' },
             h('div', { className: 'al-row', style: { gap: 6 } }, h('span', { className: 'al-dot', 'aria-hidden': 'true' }), h('strong', null, `${t('app.name')} · ${title}`),
               h('span', { className: 'al-muted al-small', role: 'status' }, interpolate(t('scan.findings'), { n: m.total ?? 0 })),
               m.elapsedMs !== undefined ? h('span', { className: 'al-muted al-small' }, interpolate(t('scan.duration'), { s: (m.elapsedMs / 1000).toFixed(1) })) : null),
-            h('span', { className: 'al-row', style: { gap: 6 } },
-              report.path ? h('button', { type: 'button', className: 'al-btn link al-loc', title: t('report.open'), onClick: () => openFile(joinPath(cwd, report.path)) }, report.path) : null,
-              h('button', { type: 'button', className: 'al-btn link', disabled: report.busy, onClick: () => makeReport('markdown') }, report.busy ? t('report.generating') : t('report.title')))),
-          page?.error ? h('div', { className: 'al-error al-small', role: 'alert' }, interpolate(t('triage.error'), { message: page.error })) : null,
-          report.error ? h('div', { className: 'al-error al-small', role: 'alert' }, interpolate(t('report.inline'), { reason: report.error })) : null,
+            open),
           m.counts ? h(Counts, { counts: m.counts, t }) : null,
-          (m.total ?? 0) === 0 ? h('div', { className: 'al-muted al-small' }, t('scan.noFindings')) : null,
-          h('div', null, list.map((f) => h(FindingRow, { key: f.fingerprint, f, openFile, cwd, t, showTriage: true, onTriage: patchRow }))),
-          report.inline && !report.path ? h('details', { className: 'al-small' }, h('summary', null, t('report.inline')), h('pre', { className: 'al-snippet', style: { maxHeight: '16em' } }, report.inline)) : null,
-          (m.total ?? 0) > (m.top ?? []).length ? h('div', { className: 'al-row', style: { gap: 8 } },
-            h('span', { className: 'al-small al-muted' }, interpolate(t('card.showing'), { shown, total: m.total ?? 0 })),
-            h('button', { type: 'button', className: 'al-btn link', onClick: () => (expanded ? (setRows(null), setPage(null)) : loadPage()), 'aria-expanded': expanded }, expanded ? t('card.showLess') : t('card.viewAll')),
-            expanded && page?.nextCursor ? h('button', { type: 'button', className: 'al-btn link', onClick: () => loadPage(page.nextCursor) }, t('card.nextPage')) : null) : null,
-          m.suggestedSkills?.length ? h('div', { className: 'al-small al-muted al-ellipsis' }, `${t('card.suggestedSkills')}${t('punct.colon')} `, m.suggestedSkills.flatMap((s, i) => (i ? [t('punct.dot')] : []).concat([h('span', { key: s.name, title: s.reason }, `${s.name} (${s.reason})`)]))) : null))
+          (m.total ?? 0) === 0 ? h('div', { className: 'al-muted al-small' }, t('scan.noFindings')) : null))
     }
 
     function AuditReportCard(props) {
@@ -537,7 +816,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'al-card' },
           h('div', { className: 'al-row between' },
             h('div', { className: 'al-row', style: { gap: 6 } }, h('span', { className: 'al-dot' }), h('strong', null, `${t('app.name')} · ${t('report.title')}`),
-              h('span', { className: 'al-muted al-small' }, interpolate(t('report.written'), { format: r.format ?? 'markdown', bytes: fmtBytes(r.bytes) }))),
+              h('span', { className: 'al-muted al-small' }, interpolate(t('report.written'), { format: r.format ?? 'markdown', bytes: fmtBytes(r.bytes) }).replace(/\s*·\s*$/, ''))),
             r.written && r.path ? h('button', { type: 'button', className: 'al-btn primary', onClick: () => openFile(joinPath(cwd, r.path)) }, t('report.open')) : null),
           r.written ? null : h('div', { className: 'al-muted al-small' }, t('report.inline')),
           meta.counts ? h(Counts, { counts: meta.counts, t }) : null))
@@ -550,64 +829,16 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'al-root' }, h(Styles), h('div', { className: 'al-card' }, h('pre', { className: 'al-snippet', style: { maxHeight: '14em' } }, text)))
     }
 
-    // ── composer dock ───────────────────────────────────────────────────────
-    function AuditStatusDock({ sessionId, t }) {
-      const { state, cancel, refresh } = useAuditStream(sessionId)
-      const [open, setOpen] = useState(false)
-      const [page, setPage] = useState(null)
-      const loadPage = useCallback(async (cursor) => {
-        try { setPage(await api(`/findings?session=${encodeURIComponent(sessionId)}&limit=100&floor=info${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`)) }
-        catch (e) { setPage({ items: [], total: 0, error: e.message }) }
-      }, [sessionId])
-      useEffect(() => { if (open) loadPage() }, [open, sessionId, state.last, loadPage])
-      const active = state.active
-      const last = state.last
-      const cwd = state.cwd
-      if (state.loading) return null
-      if (!active && !last) return state.error ? h('div', { className: 'al-root al-dock', 'data-audit-lens-dock': 'error' }, h(Styles), h('span', { className: 'al-error al-small', role: 'alert' }, interpolate(t('dock.error'), { message: state.error }))) : null
-      const tri = state.triage ?? {}
-      const reviewed = (tri.confirmed ?? 0) + (tri.false_positive ?? 0) + (tri.accepted ?? 0)
-      const patchRow = (r) => {
-        const u = r?.updated
-        if (u) setPage((prev) => (prev ? { ...prev, items: prev.items.map((f) => (f.fingerprint === u.fingerprint ? { ...f, ...u } : f)) } : prev))
-        refresh()
-      }
-      return h('div', { className: 'al-root al-dock', 'data-audit-lens-dock': 'true' }, h(Styles),
-        active ? h(React.Fragment, null, h(ProgressView, { active, t, compact: true }), h(CancelButton, { active, cancel, t }))
-          : h(React.Fragment, null,
-            h('span', { className: 'al-dot', 'aria-hidden': 'true' }),
-            h('span', { className: 'al-ellipsis', role: 'status' }, interpolate(t('dock.last'), { time: fmtTime(last.endedAt), files: last.files ?? 0, critical: last.counts?.critical ?? 0, high: last.counts?.high ?? 0 })),
-            h('span', { className: `al-chip ${reviewed >= (tri.active ?? 0) && (tri.active ?? 0) > 0 ? 'ok' : 'idle'}` }, interpolate(t('dock.review'), { done: reviewed, total: tri.active ?? 0 })),
-            state.strict ? h('span', { className: 'al-chip warn' }, t('dock.readonly')) : null,
-            state.degraded ? h('span', { className: 'al-chip warn', title: t('dock.degraded') }, t('dock.degradedShort')) : null,
-            h('button', { type: 'button', className: 'al-btn link', onClick: () => setOpen((v) => !v), 'aria-expanded': open }, open ? t('dock.hide') : t('dock.view'))),
-        open && page ? h('div', { className: 'al-card', style: { flexBasis: '100%' } },
-          page.error ? h('div', { className: 'al-error al-small', role: 'alert' }, interpolate(t('dock.error'), { message: page.error })) : null,
-          page.items.length === 0 && !page.error ? h('div', { className: 'al-muted al-small' }, t('scan.noFindings')) : page.items.map((f) => h(FindingRow, { key: f.fingerprint, f, cwd, t, showTriage: true, onTriage: patchRow })),
-          page.nextCursor ? h('button', { type: 'button', className: 'al-btn link', onClick: () => loadPage(page.nextCursor) }, t('card.nextPage')) : null) : null)
-    }
-
     // ── header action ───────────────────────────────────────────────────────
-    function AuditHeaderAction({ sessionId, remote, t }) {
-      const { state } = useAuditStream(sessionId)
-      const [busy, setBusy] = useState(false)
-      const [error, setError] = useState('')
-      const active = state.active
-      const run = async () => {
-        setBusy(true); setError('')
-        try {
-          const r = await remote.commands.execute(sessionId, '/audit', [], new AbortController().signal)
-          if (r && r.kind === 'error') setError(r.text ?? t('scan.failed'))
-        } catch (e) { setError(String(e?.message ?? e)) }
-        setBusy(false)
-      }
-      return h('div', { className: 'al-root', 'data-audit-lens-header': 'true', title: error || (active ? t('header.running') : t('header.tooltip')) }, h(Styles),
-        h('button', { type: 'button', className: 'al-btn icon al-headerbtn', 'aria-label': active ? t('header.running') : t('header.run'), disabled: busy || Boolean(active), onClick: run },
-          h('span', { className: `al-dot${active ? ' pulse' : ''}`, 'aria-hidden': 'true' }),
+    // The session header only navigates to the tab; the tab owns running,
+    // progress and errors, so the transcript stays untouched.
+    function AuditHeaderAction({ t, openPanel }) {
+      return h('div', { className: 'al-root', 'data-audit-lens-header': 'true', title: t('panel.open') }, h(Styles),
+        h('button', { type: 'button', className: 'al-btn icon al-headerbtn', 'aria-label': t('panel.open'), onClick: openPanel },
           h('svg', { width: 14, height: 14, viewBox: '0 0 36 36', 'aria-hidden': 'true' },
             h('path', { d: 'M18 4.5 28.5 8.3V16c0 7.1-4.4 12.8-10.5 15.2C11.9 28.8 7.5 23.1 7.5 16V8.3Z', fill: 'currentColor' }),
             h('circle', { cx: 16, cy: 15.5, r: 5.2, fill: 'none', stroke: 'var(--dsw-alias-bg-layer-2)', strokeWidth: 2.4 })),
-          h('span', { className: 'al-header-label' }, t('header.run'))))
+          h('span', { className: 'al-header-label' }, t('header.open'))))
     }
 
     // ── settings page ───────────────────────────────────────────────────────
@@ -712,7 +943,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'remote', 'remote.commands'],
+      inject: ['slots', 'locale', 'layout', 'uiSession'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, 'en', DICTS.en), 'audit-lens: en')
         ctx.effect(() => ctx.locale.register(NS, 'zh', DICTS.zh), 'audit-lens: zh')
@@ -722,21 +953,48 @@ window.__ModuleLoader__.load({
           return () => { for (const d of disposers.reverse()) d() }
         }
 
+        const openPanel = () => {
+          try { ctx.layout.selectPanel(PANEL_ID) } catch { /* the panel is not mounted yet */ }
+        }
+        // The tab is root-scoped, so it follows the main view's Session binding
+        // instead of receiving a `sessionId` prop.
+        const sessionSource = ctx.uiSession?.adapter?.current
+        // Findings and reports open in the right Sidebar; the Session itself
+        // stays untouched. Absent service means plain, non-clickable paths.
+        const openInSidebar = (sessionId, cwd, path, line) => {
+          const sidebarRight = ctx.get('sidebarRight')
+          if (!sidebarRight || typeof sidebarRight.openResourceIn !== 'function') return false
+          try {
+            const address = fileAddress(sessionId, joinPath(cwd, path))
+            sidebarRight.openResourceIn(sessionId, address, line ? { params: { line } } : undefined)
+            return true
+          } catch { return false }
+        }
+
+        ctx.slots.inject('main', () => registerAll([
+          () => ctx.slots.register({
+            name: 'main', key: PANEL_ID, locale: NS,
+            inject: () => ({ sessionSource, openInSidebar }),
+          }, AuditLensPage),
+        ]))
+
+        ctx.slots.inject('sidebar.panellist', () => registerAll([
+          () => ctx.slots.register({
+            name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS,
+            label: () => ctx.locale.bind(NS)('app.name'),
+          }, AuditPanelIcon),
+        ]))
+
         ctx.slots.inject('tool.call.toolview', () => registerAll([
-          () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_scan', locale: NS }, AuditScanCard),
+          () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_scan', locale: NS, inject: () => ({ openPanel }) }, AuditScanCard),
           () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_report', locale: NS }, AuditReportCard),
           () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_findings', locale: NS }, AuditGenericCard),
           () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_triage', locale: NS }, AuditGenericCard),
           () => ctx.slots.register({ name: 'tool.call.toolview', key: 'audit_rules', locale: NS }, AuditGenericCard),
         ]))
 
-        ctx.slots.inject('conversation.composer.dock', () => registerAll([
-          () => ctx.slots.register({ name: 'conversation.composer.dock', id: 'audit-lens-status', order: 20, locale: NS }, AuditStatusDock),
-        ]))
-
         ctx.slots.inject('conversation.session.header.actions', () => registerAll([
-          () => ctx.slots.register({ name: 'conversation.session.header.actions', id: 'audit-lens-run', order: 5, locale: NS },
-            (props) => h(AuditHeaderAction, { ...props, remote: ctx.remote })),
+          () => ctx.slots.register({ name: 'conversation.session.header.actions', id: 'audit-lens-run', order: 5, locale: NS, inject: () => ({ openPanel }) }, AuditHeaderAction),
         ]))
 
         ctx.slots.inject('settings.section', () => registerAll([

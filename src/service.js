@@ -204,13 +204,15 @@ export class AuditService {
   lastFor(sessionId) { return this.bus.lastFor(sessionId) }
 
   /**
-   * Run a scan. @param {{ agent: any, cwd: string, scope: string, path?: string, base?: string, rules?: string[], external?: boolean, signal: AbortSignal, trigger?: string, onProgress?: Function }} params
+   * Run a scan. @param {{ agent: any, cwd: string, scope: string, path?: string, base?: string, rules?: string[], external?: boolean, signal: AbortSignal, trigger?: string, scanId?: string, onProgress?: Function }} params
    */
   async run(params) {
     const { agent, cwd } = params
     const ws = await this.workspace(cwd)
     await this.loadIgnore(ws, cwd)
-    const scanId = newScanId()
+    // A caller that started the scan from the UI already holds its id, so the
+    // progress stream can be followed from the first frame.
+    const scanId = params.scanId ?? newScanId()
     const ac = new AbortController()
     const signal = params.signal ? AbortSignal.any([params.signal, ac.signal]) : ac.signal
     this.controllers.set(scanId, ac)
