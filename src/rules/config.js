@@ -1,0 +1,218 @@
+// Rule pack: config — containers, CI pipelines, Kubernetes and service configuration.
+const DOCKER = ['dockerfile']
+const COMPOSE = ['compose', 'kubernetes', 'helm', 'yaml']
+const GH = ['github-actions']
+const CI = ['github-actions', 'gitlab-ci']
+
+export default [
+  // ── Dockerfile ───────────────────────────────────────────────────────────
+  {
+    id: 'dockerfile-no-nonroot-user', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: DOCKER, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'least-privilege'],
+    fileCheck: (text) => (/^\s*USER\s+\S+/m.test(text) && /^\s*USER\s+(?!root\b)\S+/mi.test(text)) ? [] : [{ line: 1, column: 1, match: '' }],
+    message: 'Container never switches to a non-root user',
+    remediation: 'Create a dedicated user and finish the image with USER <user>; set runAsUser in the pod when needed.',
+  },
+  {
+    id: 'dockerfile-user-root', severity: 'low', confidence: 'medium', category: 'config',
+    languages: DOCKER, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'least-privilege'],
+    pattern: String.raw`^\s*USER\s+root\s*$`,
+    message: 'Dockerfile sets USER root',
+    remediation: 'Run the final stage as a non-root user; use root only in a separate build stage.',
+  },
+  {
+    id: 'dockerfile-latest-base-image', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: DOCKER, cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'unpinned-image'],
+    pattern: String.raw`^\s*FROM\s+[\w./-]+(\s+AS\s+\w+)?\s*$|^\s*FROM\s+[\w./-]+:latest\b`,
+    notContext: String.raw`scratch|\$\{|ARG\s|BUILDPLATFORM|@sha256`,
+    message: 'Base image uses a mutable or missing tag (latest)',
+    remediation: 'Pin base images to an immutable digest (name:tag@sha256:…) and update them deliberately.',
+  },
+  {
+    id: 'dockerfile-secret-in-build-args', severity: 'critical', confidence: 'high', category: 'config',
+    languages: DOCKER, cwe: ['CWE-798'], tags: ['owasp-a02', 'secret', 'container'],
+    flags: 'i',
+    pattern: String.raw`^\s*(ARG|ENV)\s+\w*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)\w*\s*=\s*\S+`,
+    notContext: String.raw`=\s*$|=\s*\$\{?\w+\}?\s*$|=\s*["']?\$\{`,
+    message: 'Secret material passed as a Docker ARG or ENV',
+    remediation: 'ARG/ENV values persist in image layers and history; use BuildKit secrets (--secret) or runtime secrets.',
+  },
+  {
+    id: 'dockerfile-privileged-flags', severity: 'high', confidence: 'high', category: 'config',
+    languages: ['dockerfile', 'shell', 'compose', 'kubernetes', 'helm', 'yaml'], cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'privileged'],
+    pattern: String.raw`--privileged\b|--security-opt\s+seccomp=unconfined|--cap-add\s*=\s*SYS_ADMIN|--pid=host|--network=host`,
+    message: 'Container runs with privileged or host-level options',
+    remediation: 'Drop the flag; grant only the specific capability or namespace the workload needs.',
+  },
+
+  // ── Compose / Kubernetes ─────────────────────────────────────────────────
+  {
+    id: 'k8s-privileged', severity: 'high', confidence: 'high', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'privileged'],
+    pattern: String.raw`^\s*privileged\s*:\s*["']?true`,
+    message: 'Workload runs privileged',
+    remediation: 'Remove privileged mode and grant specific capabilities through securityContext.',
+  },
+  {
+    id: 'k8s-docker-socket-mounted', severity: 'critical', confidence: 'high', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'privileged'],
+    pattern: String.raw`/var/run/docker\.sock`,
+    message: 'Docker socket mounted into a container',
+    remediation: 'Do not mount the host Docker socket; it grants root-equivalent control of the host.',
+  },
+  {
+    id: 'k8s-cap-sys-admin', severity: 'high', confidence: 'high', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'capabilities'],
+    pattern: String.raw`^\s*-\s*["']?(SYS_ADMIN|NET_ADMIN|SYS_PTRACE|DAC_READ_SEARCH|BPF|SYS_MODULE)\b`,
+    message: 'Dangerous Linux capability added',
+    remediation: 'Remove the capability or scope it to the minimum required.',
+  },
+  {
+    id: 'k8s-host-namespaces', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-250'], tags: ['owasp-a05', 'container'],
+    pattern: String.raw`^\s*(hostNetwork|hostPID|hostIPC|pid|network_mode)\s*:\s*["']?(true|host)\b`,
+    message: 'Container shares a host namespace',
+    remediation: 'Avoid host namespaces; use a dedicated network policy or device plugin instead.',
+  },
+  {
+    id: 'k8s-run-as-root', severity: 'high', confidence: 'medium', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-250'], tags: ['owasp-a05', 'container', 'least-privilege'],
+    pattern: String.raw`^\s*runAsUser\s*:\s*["']?0\b|^\s*allowPrivilegeEscalation\s*:\s*["']?true`,
+    message: 'Pod runs as root or allows privilege escalation',
+    remediation: 'Set runAsUser to a non-zero UID, allowPrivilegeEscalation: false, and a read-only root filesystem.',
+  },
+  {
+    id: 'k8s-image-latest', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'unpinned-image'],
+    pattern: String.raw`^\s*image\s*:\s*["']?[\w./:-]+\s*$`,
+    notContext: String.raw`:[a-zA-Z0-9_.-]+\s*$|@sha256`,
+    message: 'Container image has no tag (implicitly latest)',
+    remediation: 'Pin the image to an immutable tag or digest.',
+  },
+  {
+    id: 'k8s-plaintext-secret', severity: 'critical', confidence: 'high', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-312', 'CWE-798'], tags: ['owasp-a02', 'secret', 'kubernetes'],
+    pattern: String.raw`^\s*(password|passwd|token|secret|apiKey|api_key|client_secret|privateKey|secretKey)\s*:\s*["']?[^\s"'{&*]+\s*$`,
+    notContext: String.raw`:\s*["']?\$\{|\$\(|valueFrom|secretKeyRef|configMapKeyRef|:\s*["']?<[A-Za-z_-]+>`,
+    message: 'Secret stored as a plaintext manifest value',
+    remediation: 'Use a Secret with external secret management (Sealed Secrets, External Secrets Operator) and reference it by name.',
+  },
+  {
+    id: 'k8s-tls-disabled-port', severity: 'low', confidence: 'low', category: 'config',
+    languages: COMPOSE, cwe: ['CWE-319'], tags: ['owasp-a02', 'tls'],
+    pattern: String.raw`^\s*-\s*containerPort\s*:\s*2375\s*$|^\s*"?2375:2375"?`,
+    message: 'Docker daemon TLS port exposed',
+    remediation: 'Do not expose the Docker daemon on 2375; use the authenticated TLS port 2376 or a socket.',
+  },
+
+  // ── GitHub Actions ───────────────────────────────────────────────────────
+  {
+    id: 'github-actions-pull-request-target-checkout', severity: 'critical', confidence: 'high', category: 'config',
+    languages: GH, cwe: ['CWE-94', 'CWE-829'], tags: ['owasp-a08', 'supply-chain', 'ci'],
+    pattern: String.raw`^\s*[-]?\s*(on:\s*)?pull_request_target\s*:?\s*$`,
+    also: String.raw`actions/checkout`,
+    notAlso: String.raw`event\.pull_request\.head\.sha\s*==\s*github\.event\.repository\.default_branch|persist-credentials:\s*false`,
+    message: 'pull_request_target workflow checks out PR code',
+    remediation: 'Never check out PR head code in pull_request_target; gate the job on github.event.pull_request.head.repo.full_name == github.repository.',
+  },
+  {
+    id: 'github-actions-script-injection', severity: 'critical', confidence: 'high', category: 'config',
+    languages: GH, cwe: ['CWE-78'], tags: ['owasp-a03', 'command-injection', 'ci'],
+    pattern: String.raw`\$\{\{\s*github\.event\.(pull_request\.(title|body)|issue\.(title|body)|head_commit\.message|commits\[\d+\]\.message|review\.body|comment\.body|discussion\.(title|body))\s*\}\}`,
+    message: 'Attacker-controlled event data interpolated into a script',
+    remediation: 'Pass untrusted values through an environment variable (env:) and reference "$VAR" in run:, never inline ${{ }}.',
+  },
+  {
+    id: 'github-actions-unpinned-action', severity: 'high', confidence: 'medium', category: 'config',
+    languages: GH, cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'ci'],
+    pattern: String.raw`^\s*-\s*uses:\s*[\w.-]+/[\w./-]+(\s*#.*)?$`,
+    notContext: String.raw`@sha256:[a-f0-9]{40,64}|docker://|uses:\s*\./`,
+    message: 'Action pinned to a branch or tag rather than a commit',
+    remediation: 'Pin third-party actions to a full commit SHA: uses: owner/action@<40-char sha>.',
+  },
+  {
+    id: 'github-actions-permissions-wildcard', severity: 'high', confidence: 'medium', category: 'config',
+    languages: GH, cwe: ['CWE-250'], tags: ['owasp-a05', 'ci', 'least-privilege'],
+    pattern: String.raw`^\s*permissions\s*:\s*["']?(write-all|read-all)\s*$`,
+    message: 'Workflow grants wildcard token permissions',
+    remediation: 'Declare the minimum permissions per workflow/job (permissions: contents: read).',
+  },
+  {
+    id: 'github-actions-secrets-echo', severity: 'critical', confidence: 'high', category: 'config',
+    languages: CI, cwe: ['CWE-532'], tags: ['owasp-a02', 'secret', 'ci'],
+    pattern: String.raw`\becho\s+[^|&;\n]*\bsecrets\.[A-Z0-9_]+`,
+    notContext: String.raw`\|\s*(grep|awk|sed|cut|wc|test)\b|>>\s*/dev/null`,
+    message: 'Workflow logs a secret',
+    remediation: 'Never print secrets; mask values with ::add-mask:: or avoid echoing them at all.',
+  },
+  {
+    id: 'ci-debug-with-secrets', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: CI, cwe: ['CWE-532'], tags: ['owasp-a02', 'secret', 'ci'],
+    pattern: String.raw`^\s*(set\s+-x|set\s+-o\s+xtrace|-?\s*set\s*:\s*\[?-x|shell\s*:\s*bash\s+-x|-?\s*debug)\s*:?\s*$`,
+    also: String.raw`secrets\.`,
+    message: 'Debug/xtrace enabled in a job that handles secrets',
+    remediation: 'Disable set -x and debug options in steps that use secrets.',
+  },
+  {
+    id: 'github-actions-cache-poisoning-pr', severity: 'medium', confidence: 'low', category: 'config',
+    languages: GH, cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'ci'],
+    pattern: String.raw`^\s*[-]?\s*pull_request_target\s*:?\s*$`,
+    also: String.raw`actions/cache`,
+    message: 'pull_request_target workflow shares a cache with untrusted code',
+    remediation: 'Scope cache keys by trust level and avoid caches in privileged workflows.',
+  },
+  {
+    id: 'gitlab-ci-secrets-in-variables', severity: 'critical', confidence: 'high', category: 'config',
+    languages: ['gitlab-ci'], cwe: ['CWE-798'], tags: ['owasp-a02', 'secret', 'ci'],
+    pattern: String.raw`^\s*(password|token|secret|api_key|private_key)\s*:\s*["']?[A-Za-z0-9+/=_-]{16,}\s*$`,
+    notContext: String.raw`\$\{?\w+\}?\s*$|:\s*\[|variables:`,
+    message: 'Secret written as a CI/CD variable in the pipeline file',
+    remediation: 'Move the value to GitLab CI/CD variables (masked/protected) and reference it as $NAME.',
+  },
+
+  // ── SSH / service configuration ──────────────────────────────────────────
+  {
+    id: 'ssh-password-authentication-yes', severity: 'high', confidence: 'high', category: 'config',
+    languages: null, files: ['sshd_config', '*sshd_config*'], cwe: ['CWE-1391'], tags: ['owasp-a02', 'ssh'],
+    pattern: String.raw`^\s*PasswordAuthentication\s+yes\b`,
+    message: 'SSH password authentication enabled',
+    remediation: 'Disable password authentication and use public keys: PasswordAuthentication no.',
+  },
+  {
+    id: 'ssh-permit-root-login-yes', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: null, files: ['sshd_config', '*sshd_config*'], cwe: ['CWE-1391'], tags: ['owasp-a02', 'ssh'],
+    pattern: String.raw`^\s*PermitRootLogin\s+yes\b`,
+    message: 'Root may log in over SSH',
+    remediation: 'Set PermitRootLogin no (or prohibit-password) and use sudo for administration.',
+  },
+  {
+    id: 'db-bind-all-interfaces', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: ['yaml', 'ini', 'conf', 'toml', 'properties', 'env'], cwe: ['CWE-668'], tags: ['owasp-a05', 'network'],
+    pattern: String.raw`^\s*(bind-address|bind_ip|bindip|BIND|HOST|listen_addresses)\s*[:=]\s*["']?(0\.0\.0\.0|::|\*)\s*$`,
+    notContext: String.raw`#\s|localhost`,
+    message: 'Service bound to all network interfaces',
+    remediation: 'Bind to localhost or a private interface and put a firewall/reverse proxy in front.',
+  },
+  {
+    id: 'debug-enabled-in-config', severity: 'low', confidence: 'low', category: 'config',
+    languages: ['yaml', 'json', 'ini', 'toml', 'properties', 'env', 'python'], cwe: ['CWE-489'], tags: ['owasp-a05', 'debug'],
+    pattern: String.raw`^\s*(DEBUG|debug)\s*[:=]\s*["']?(true|True|1|yes)\s*$`,
+    notContext: String.raw`test|dev(elopment)?|local`,
+    message: 'Debug mode enabled in configuration',
+    remediation: 'Disable debug in production configuration; debug pages leak stack traces and internals.',
+  },
+  {
+    id: 'terraform-public-acl-block-disabled', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: ['terraform'], cwe: ['CWE-732'], tags: ['owasp-a01', 'cloud', 'storage'],
+    pattern: String.raw`(block_public_acls|block_public_policy|ignore_public_acls)\s*=\s*false`,
+    message: 'S3 public access block disabled',
+    remediation: 'Keep all four public access block settings enabled unless the bucket is intentionally public.',
+  },
+  {
+    id: 'terraform-unencrypted-storage', severity: 'medium', confidence: 'medium', category: 'config',
+    languages: ['terraform'], cwe: ['CWE-311'], tags: ['owasp-a02', 'encryption', 'cloud'],
+    pattern: String.raw`^\s*encrypted\s*=\s*false|^\s*storage_encrypted\s*=\s*false`,
+    message: 'Storage encryption disabled',
+    remediation: 'Enable encryption at rest for volumes, databases and buckets.',
+  },
+]

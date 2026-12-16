@@ -1,0 +1,4 @@
+# Rule fixtures deliberately contain vulnerable samples and fake credentials.
+ignore:
+  - path: 'test/**'
+    reason: 'rule fixtures: deliberately vulnerable samples and fake credentials'

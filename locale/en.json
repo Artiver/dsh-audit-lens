@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AuditLens",
+    "description": "Code audit with live progress. Ask the agent to audit the repository, or run /audit (workspace), /audit-changed (files edited in this session) or /audit src (one path): AuditLens scans for leaked secrets, injection, unsafe deserialization, web, crypto, path-traversal and infrastructure-configuration risks without executing repository code, shows live progress with a cancel control above the composer, and returns the top findings with file:line evidence. Review with audit_triage (confirmed / false positive / accepted risk), get the full list with audit_findings, and export Markdown, SARIF 2.1.0 or self-contained HTML with /audit-report or audit_report into .audit-lens/reports. /audit-mode readonly blocks write, edit, apply_patch and shell tools for this session until /audit-mode off. Team skills in <repo>/.audit-lens/skills are suggested to the model only after /audit-trust-skills on. Optional: an external Semgrep binary, auto-scan after edits, and custom rules in .audit-lens/rules. Findings, triage and baselines stay on this machine; turning the plugin off removes its tools, commands and UI.",
+    "detail": "docs/DETAIL.md"
+  }
+}

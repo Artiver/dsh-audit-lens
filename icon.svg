@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="AuditLens">
+  <defs>
+    <mask id="al-lens-hole" maskUnits="userSpaceOnUse" x="0" y="0" width="36" height="36">
+      <rect width="36" height="36" fill="#fff"/>
+      <circle cx="16" cy="15.5" r="4.1" fill="#000"/>
+    </mask>
+  </defs>
+  <path d="M18 4.5 28.5 8.3V16c0 7.1-4.4 12.8-10.5 15.2C11.9 28.8 7.5 23.1 7.5 16V8.3Z" fill="#3b6fd1" mask="url(#al-lens-hole)"/>
+  <circle cx="16" cy="15.5" r="5.2" fill="none" stroke="#e0962e" stroke-width="2.4"/>
+  <path d="M19.9 19.4 24.2 23.7" stroke="#e0962e" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

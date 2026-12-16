@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "审计透镜",
+    "description": "带实时进度的代码审计。直接让智能体审计仓库，或运行 /audit（整个工作区）、/audit-changed（本会话改动的文件）、/audit src（指定路径）：审计透镜在不执行仓库代码的前提下扫描密钥泄露、注入、不安全反序列化、Web、加密误用、路径穿越与基础设施配置风险，输入框上方实时显示进度并可随时取消，返回带 文件:行 证据的重点发现。用 audit_triage 复核（确认 / 误报 / 接受风险），用 audit_findings 分页获取完整清单，用 /audit-report 或 audit_report 导出 Markdown、SARIF 2.1.0 或自包含 HTML 到 .audit-lens/reports。/audit-mode readonly 会在本会话阻断 write、edit、apply_patch 与 shell 工具，直到 /audit-mode off。团队技能放在 <仓库>/.audit-lens/skills，执行 /audit-trust-skills on 后才会建议给模型。可选：外部 Semgrep、编辑后自动扫描、.audit-lens/rules 自定义规则。发现、复核与基线只保存在本机；关闭插件后其工具、命令与界面一并移除。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

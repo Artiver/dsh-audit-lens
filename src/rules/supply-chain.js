@@ -1,0 +1,61 @@
+// Rule pack: supply-chain (optional) — dependency manifests and install scripts.
+export default [
+  {
+    id: 'supply-chain-git-or-url-dependency', severity: 'high', confidence: 'medium', category: 'supply-chain',
+    languages: ['json'], files: ['package.json'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'npm'],
+    pattern: String.raw`^\s*"[^"]+"\s*:\s*["'](git\+?ssh://|git://|https?://|github:|gitlab:|bitbucket:)[^"']+["']`,
+    message: 'npm dependency fetched from a URL or git repository',
+    remediation: 'Prefer a published registry version pinned in the lockfile; if unavoidable, pin the git dependency to a full commit SHA.',
+  },
+  {
+    id: 'supply-chain-npm-lifecycle-script', severity: 'high', confidence: 'medium', category: 'supply-chain',
+    languages: ['json'], files: ['package.json'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'npm'],
+    pattern: String.raw`^\s*"(preinstall|install|postinstall|prepare)"\s*:\s*["'][^"']*(curl|wget|https?://|node-gyp|child_process|\|\s*(ba)?sh)\b`,
+    message: 'Lifecycle script downloads or executes code at install time',
+    remediation: 'Remove network calls from lifecycle scripts; keep install hooks minimal and reviewable.',
+  },
+  {
+    id: 'supply-chain-requirements-unpinned', severity: 'low', confidence: 'low', category: 'supply-chain',
+    languages: ['plaintext'], files: ['requirements*.txt'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'pip'],
+    pattern: String.raw`^[A-Za-z0-9_.\[\]-]+(>=|>|<=|<|~=|\s*$)`,
+    notContext: String.raw`==[0-9a-z.+!-]+(--hash=|$)|^\s*-r\s|^\s*#|^\s*--`,
+    message: 'Python requirement not pinned to an exact version',
+    remediation: 'Pin dependencies with == and record hashes (pip-tools, uv lock or pip hash-checking mode).',
+  },
+  {
+    id: 'supply-chain-pip-install-remote', severity: 'high', confidence: 'medium', category: 'supply-chain',
+    languages: ['shell', 'dockerfile', 'yaml', 'github-actions', 'gitlab-ci'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'pip'],
+    pattern: String.raw`\bpip3?\s+install\s+[^|;&\n]*(https?://|git\+|\.whl\b)`,
+    notContext: String.raw`--require-hashes|--hash`,
+    message: 'pip installs from a URL or local wheel without hash checking',
+    remediation: 'Install from a hashed requirements file (pip install --require-hashes -r requirements.txt).',
+  },
+  {
+    id: 'supply-chain-npm-install-unsafe-flags', severity: 'medium', confidence: 'medium', category: 'supply-chain',
+    languages: ['shell', 'dockerfile', 'yaml', 'github-actions', 'gitlab-ci'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'npm'],
+    pattern: String.raw`\b(npm|pnpm|yarn)\s+(install|i|add)\b[^|;&\n]*(--ignore-scripts=false|--no-package-lock|--force|--legacy-peer-deps| StrictPeerDependencies=false)`,
+    message: 'Package install disables lockfile or script protections',
+    remediation: 'Keep the lockfile committed and avoid flags that weaken dependency resolution.',
+  },
+  {
+    id: 'supply-chain-npm-install-no-lockfile', severity: 'medium', confidence: 'medium', category: 'supply-chain',
+    languages: ['dockerfile'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'npm'],
+    pattern: String.raw`^\s*RUN\s+[^#]*\b(npm\s+(install|i)\b|yarn\s+install\b)(?!\s+--frozen-lockfile)(?!\s+--ci)\s*(&&|;|\s*$)`,
+    message: 'Container install does not use the lockfile',
+    remediation: 'Use npm ci or npm install --frozen-lockfile (yarn --frozen-lockfile) so builds are reproducible.',
+  },
+  {
+    id: 'supply-chain-apt-add-repository-unverified', severity: 'medium', confidence: 'medium', category: 'supply-chain',
+    languages: ['shell', 'dockerfile'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain'],
+    pattern: String.raw`curl[^|;&\n]*\|\s*(sudo\s+)?(apt-key|tee\s+/etc/apt/trusted\.gpg\.d|tee\s+/etc/apt/sources\.list\.d)`,
+    message: 'APT repository or key added without verification',
+    remediation: 'Install repository keys by fingerprint (apt-key adv --keyserver … --recv-keys) or use signed .sources files.',
+  },
+  {
+    id: 'supply-chain-go-get-unpinned', severity: 'low', confidence: 'low', category: 'supply-chain',
+    languages: ['dockerfile', 'shell'], cwe: ['CWE-829'], tags: ['owasp-a08', 'supply-chain', 'go'],
+    pattern: String.raw`\bgo\s+(install|get)\s+[^@|;&\s]+\s*(&&|;|\s*$)`,
+    message: 'go install/get without a version suffix',
+    remediation: 'Pin with module@version (go install example.com/tool@v1.2.3) or build from go.mod.',
+  },
+]
