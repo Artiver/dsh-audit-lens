@@ -1,30 +1,41 @@
-// Persistence: the `audit_lens` storage domain (scans / findings / suppressions /
-// session_state) with an explicit JSON-file fallback under `.audit-lens/db/`
-// when the storage-domain service is not mounted.
+// 持久化：`audit_lens` 存储域（audits / findings / session_state），
+// 当存储域服务未挂载时退回 `.audit-lens/db/` 下的 JSON 文件。
+// 分析由 LLM 完成，这里只保存“审计记录 + 漏洞记录 + 会话状态”。
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { any, array, boolean, enumeration, number, object, string } from './validate.js'
-import { SEVERITIES, CONFIDENCE } from './rules/index.js'
+import { SEVERITIES, CONFIDENCE } from './findings.js'
 
 export const STATUSES = ['open', 'confirmed', 'false_positive', 'fixed', 'accepted']
 export const STORAGE_DOMAIN = 'audit_lens'
+export const STORAGE_VERSION = 2
 
 const countsSchema = object({
   critical: number(), high: number(), medium: number(), low: number(), info: number(),
 })
 
+export const callChainStepSchema = object({
+  file: string(true),
+  line: number(true),
+  symbol: string(true),
+  code: string(true),
+})
+
 export const findingSchema = object({
   fingerprint: string(),
-  scanId: string(),
+  auditId: string(),
   ruleId: string(),
   severity: enumeration(SEVERITIES),
   confidence: enumeration(CONFIDENCE),
   category: string(),
   file: string(),
   line: number(),
+  endLine: number(true),
   column: number(true),
   snippet: string(),
   message: string(),
+  principle: string(),
+  callChain: array(callChainStepSchema, true),
   remediation: string(true),
   cwe: array(string(), true),
   tags: array(string(), true),
@@ -34,42 +45,24 @@ export const findingSchema = object({
   createdAt: number(),
   updatedAt: number(),
   alsoAt: array(number(), true),
-  scanIds: array(string(), true),
+  auditIds: array(string(), true),
 })
 
-export const scanSchema = object({
-  scanId: string(),
+export const auditSchema = object({
+  auditId: string(),
   sessionId: string(true),
   workspaceKey: string(),
   cwd: string(),
-  scope: string(),
-  path: string(true),
-  base: string(true),
+  status: enumeration(['in_progress', 'completed', 'failed']),
+  model: string(true),
   startedAt: number(),
+  updatedAt: number(true),
   endedAt: number(true),
-  files: number(),
-  bytes: number(),
   findings: number(),
   counts: countsSchema,
   suppressed: number(true),
-  skipped: number(true),
-  ruleSetVersion: string(),
-  rulesets: array(string(), true),
-  status: enumeration(['completed', 'cancelled', 'failed', 'partial']),
-  error: string(true),
-  progress: any(true),
-  timings: any(true),
+  notes: array(any(), true),
   suggestedSkills: array(any(), true),
-  external: any(true),
-})
-
-export const suppressionSchema = object({
-  fingerprint: string(),
-  reason: string(),
-  expiresAt: number(true),
-  author: string(),
-  createdAt: number(),
-  baseline: boolean(true),
 })
 
 export const sessionStateSchema = object({
@@ -77,7 +70,7 @@ export const sessionStateSchema = object({
   strict: boolean(true),
   workspaceKey: string(true),
   cwd: string(true),
-  lastScanId: string(true),
+  lastAuditId: string(true),
   updatedAt: number(),
 })
 
@@ -105,13 +98,12 @@ export async function openStore({ storageDomain, fallbackDir, logger = console }
   if (storageDomain && typeof storageDomain.open === 'function') {
     const spec = {
       name: STORAGE_DOMAIN,
-      version: 1,
+      version: STORAGE_VERSION,
       layout: 'per-record',
       invalidRecords: 'backup-and-skip',
       tables: {
-        scans: { valueSchema: scanSchema },
+        audits: { valueSchema: auditSchema },
         findings: { valueSchema: findingSchema },
-        suppressions: { valueSchema: suppressionSchema },
         session_state: { valueSchema: sessionStateSchema },
       },
     }
@@ -132,9 +124,8 @@ export async function openStore({ storageDomain, fallbackDir, logger = console }
     if (domain) {
       return {
         tables: {
-          scans: domain.table('scans'),
+          audits: domain.table('audits'),
           findings: domain.table('findings'),
-          suppressions: domain.table('suppressions'),
           sessionState: domain.table('session_state'),
         },
         degraded: false,
@@ -149,9 +140,8 @@ export async function openStore({ storageDomain, fallbackDir, logger = console }
     if (existing && typeof existing.table === 'function') {
       return {
         tables: {
-          scans: existing.table('scans'),
+          audits: existing.table('audits'),
           findings: existing.table('findings'),
-          suppressions: existing.table('suppressions'),
           sessionState: existing.table('session_state'),
         },
         degraded: false,
@@ -173,9 +163,9 @@ export async function openStore({ storageDomain, fallbackDir, logger = console }
 }
 
 async function openJsonStore(dir) {
-  const tables = { scans: new MemoryTable(), findings: new MemoryTable(), suppressions: new MemoryTable(), sessionState: new MemoryTable() }
+  const tables = { audits: new MemoryTable(), findings: new MemoryTable(), sessionState: new MemoryTable() }
   await mkdir(dir, { recursive: true })
-  const files = { scans: 'scans.json', findings: 'findings.json', suppressions: 'suppressions.json', sessionState: 'session_state.json' }
+  const files = { audits: 'audits.json', findings: 'findings.json', sessionState: 'session_state.json' }
   for (const [name, table] of Object.entries(tables)) {
     try {
       const text = await readFile(join(dir, files[name]), 'utf8')
@@ -219,8 +209,8 @@ async function openJsonStore(dir) {
 }
 
 /**
- * Workspace-scoped view over the tables. Keys are prefixed with a short hash of
- * the workspace path so several repositories can share one store.
+ * Workspace-scoped view over the tables. Finding keys are prefixed with a short
+ * hash of the workspace path so several repositories can share one store.
  */
 export class WorkspaceStore {
   /** @param {Awaited<ReturnType<typeof openStore>>} store @param {string} workspaceKey */
@@ -240,22 +230,17 @@ export class WorkspaceStore {
     const prefix = this.workspaceKey + '-'
     for (const [k, v] of this.store.tables.findings.entries()) if (k.startsWith(prefix)) yield v
   }
-  getSuppression(fp) { return this.store.tables.suppressions.get(this.key(fp)) }
-  putSuppression(s) { return this.store.tables.suppressions.put(this.key(s.fingerprint), s) }
-  deleteSuppression(fp) { return this.store.tables.suppressions.delete(this.key(fp)) }
-  *suppressions() {
-    const prefix = this.workspaceKey + '-'
-    for (const [k, v] of this.store.tables.suppressions.entries()) if (k.startsWith(prefix)) yield v
-  }
-  putScan(scan) { return this.store.tables.scans.put(scan.scanId, scan) }
-  getScan(id) { const s = this.store.tables.scans.get(id); return s && s.workspaceKey === this.workspaceKey ? s : undefined }
-  *scans() {
+
+  putAudit(audit) { return this.store.tables.audits.put(audit.auditId, audit) }
+  getAudit(id) { const a = this.store.tables.audits.get(id); return a && a.workspaceKey === this.workspaceKey ? a : undefined }
+  *audits() {
     const out = []
-    for (const [, v] of this.store.tables.scans.entries()) if (v.workspaceKey === this.workspaceKey) out.push(v)
+    for (const [, v] of this.store.tables.audits.entries()) if (v.workspaceKey === this.workspaceKey) out.push(v)
     out.sort((a, b) => b.startedAt - a.startedAt)
     yield* out
   }
-  latestScan() { const it = this.scans().next(); return it.done ? undefined : it.value }
+  latestAudit() { const it = this.audits().next(); return it.done ? undefined : it.value }
+
   getSessionState(sessionId) { return this.store.tables.sessionState.get(sessionId) }
   putSessionState(state) { return this.store.tables.sessionState.put(state.sessionId, state) }
   flush() { return this.store.flush() }

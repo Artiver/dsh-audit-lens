@@ -173,41 +173,8 @@ export function languageOf(path) {
   return EXT_LANG[ext] ?? 'plaintext'
 }
 
-/** Languages that the rule packs target by default. */
-export const SOURCE_LANGS = new Set([
-  'javascript', 'typescript', 'python', 'go', 'java', 'kotlin', 'scala', 'ruby', 'php', 'csharp',
-  'shell', 'powershell', 'yaml', 'json', 'github-actions', 'gitlab-ci', 'compose', 'dockerfile',
-  'kubernetes', 'helm', 'terraform', 'env', 'c', 'cpp', 'rust', 'swift',
-])
-
-/** @param {string} text */
-export function looksBinary(text) {
-  const head = text.slice(0, 8192)
-  if (head.includes('\0')) return true
-  // Count C0 control characters other than tab/newline/CR/form feed.
-  let ctrl = 0
-  for (let i = 0; i < head.length; i++) {
-    const code = head.charCodeAt(i)
-    if (code < 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12) ctrl++
-  }
-  return ctrl > head.length / 32 && ctrl > 4
-}
-
-/** Shannon entropy over the string's characters. @param {string} s */
-export function shannonEntropy(s) {
-  if (s.length === 0) return 0
-  const freq = new Map()
-  for (const ch of s) freq.set(ch, (freq.get(ch) ?? 0) + 1)
-  let h = 0
-  for (const n of freq.values()) {
-    const p = n / s.length
-    h -= p * Math.log2(p)
-  }
-  return h
-}
-
 /**
- * Minimal YAML-subset reader for `.audit-lens/ignore.yml` and rule files:
+ * Minimal YAML-subset reader for `.audit-lens/ignore.yml`:
  * nested mappings by 2-space indentation, `- ` lists (scalars or mappings),
  * scalars, quoted strings, inline `[a, b]` arrays and `#` comments.
  * Returns `{ value, error }`; `error` is a readable message when parsing fails.
@@ -337,11 +304,4 @@ export function parseDate(v) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return Date.parse(s + 'T00:00:00Z')
   const n = Date.parse(s)
   return Number.isNaN(n) ? NaN : n
-}
-
-/** Join URL-encoded query parts. @param {Record<string, string>} q */
-export function qs(q) {
-  const parts = Object.entries(q).filter(([, v]) => v !== undefined && v !== null && v !== '')
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-  return parts.length ? '?' + parts.join('&') : ''
 }

@@ -1,7 +1,7 @@
 {
   "name": "dsh-audit-lens",
-  "version": "0.1.0",
-  "description": "AuditLens (审计透镜): code audit with live progress — rule scanning, triage, audit skills and Markdown/SARIF/HTML reports for DeepSeek Harness.",
+  "version": "0.2.0",
+  "description": "AuditLens (审计透镜): LLM-driven code audit — the model records each vulnerability with its snippet, location, principle and call chain; triage and Chinese Markdown/SARIF/HTML reports for DeepSeek Harness.",
   "private": true,
   "type": "module",
   "exports": {
@@ -26,7 +26,6 @@
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
     "@deepseek-ai/schemastery": "~3.20.0"
   },
   "dsh": {

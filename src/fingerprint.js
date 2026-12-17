@@ -1,11 +1,10 @@
-// Fingerprints and de-duplication: a finding's identity is its path, rule and
-// the normalized code around the match, so line drift and re-formatting keep
-// the same fingerprint while a real code change produces a new one.
+// 指纹与去重：一条漏洞的身份由「路径 + 类别规则 + 归一化后的片段代码」决定，
+// 因此重排格式或行号漂移不会产生重复记录，而真正的代码变化会得到新的指纹。
 import { sha256 } from './util.js'
-import { SEVERITY_RANK } from './rules/index.js'
+import { SEVERITY_RANK } from './findings.js'
 
 /**
- * Normalize a 1–3 line code window: trim, collapse whitespace, drop blanks.
+ * Normalize a code window: trim, collapse whitespace, drop blanks.
  * @param {readonly string[]} lines
  */
 export function normalizeWindow(lines) {

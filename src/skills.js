@@ -31,8 +31,8 @@ const LANG_KEYWORDS = {
 export function registerPlaybook(skills, content) {
   return skills.register({
     name: PLAYBOOK_NAME,
-    description: 'Code audit playbook for AuditLens: choose a scan scope, read the evidence behind each finding before judging it, separate true positives from false positives, record triage with audit_triage, split large reviews across subagents and produce Markdown/SARIF/HTML reports.',
-    whenToUse: 'The user asks to audit, review or secure code, or any audit_* tool has produced findings that need review, triage or a report.',
+    description: 'AuditLens 代码审计方法：由 LLM 阅读代码完成分析，用 audit_record 登记漏洞（片段代码、代码位置、漏洞原理、调用链），复核误报/接受风险，并导出中文 Markdown/SARIF/HTML 报告。',
+    whenToUse: '用户要求审计、评审或加固代码，或需要复核已登记漏洞、导出中文审计报告时。',
     source: 'custom',
     provider: 'audit-lens',
     invocation: { modelInvocable: true, userInvocable: true },
@@ -202,4 +202,3 @@ export function stripFrontMatter(text) {
 export async function readPlaybook(url) {
   return readFile(url, 'utf8')
 }
-

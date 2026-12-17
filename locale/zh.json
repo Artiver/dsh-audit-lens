@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "审计透镜",
-    "description": "带实时进度、独立页签的代码审计。直接让智能体审计仓库，或运行 /audit（整个工作区）、/audit-changed（本会话改动的文件）、/audit src（指定路径）：审计透镜在不执行仓库代码的前提下扫描密钥泄露、注入、不安全反序列化、Web、加密误用、路径穿越与基础设施配置风险，返回带 文件:行 证据的重点发现，不占用会话区域。审计透镜页签里可选范围运行审计、实时显示进度并可随时取消、按严重度与状态筛选发现、记录复核（确认 / 误报 / 接受风险），并导出 Markdown、SARIF 2.1.0 或自包含 HTML 到 .audit-lens/reports。/audit-mode readonly 会在本会话阻断 write、edit、apply_patch 与 shell 工具，直到 /audit-mode off。团队技能放在 <仓库>/.audit-lens/skills，执行 /audit-trust-skills on 后才会建议给模型。可选：外部 Semgrep、编辑后自动扫描、.audit-lens/rules 自定义规则。发现、复核与基线只保存在本机；关闭插件后其工具、命令与界面一并移除。",
+    "description": "LLM 驱动的代码审计，独立页签。直接让智能体审计仓库：它阅读代码后用 audit_record 登记每个漏洞的漏洞片段代码、代码位置、漏洞原理与调用链，你再按严重度与状态复核并导出全中文报告。审计透镜不包含本地静态规则引擎与外部扫描器——模型就是分析器。/audit-report 导出 Markdown、SARIF 2.1.0 或自包含 HTML 到 .audit-lens/reports；/audit-status 查看计数与复核进度；/audit-mode readonly 在本会话阻断 write、edit、apply_patch 与 shell 工具，直到 /audit-mode off；团队技能放在 <仓库>/.audit-lens/skills，执行 /audit-trust-skills on 后才会建议给模型。发现、复核与报告只保存在本机；关闭插件后其工具、命令与界面一并移除。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

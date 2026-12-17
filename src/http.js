@@ -1,11 +1,9 @@
-// HTTP routes under /audit-lens/api for the Client half. Every route requires
-// an authenticated owner Peer; bodies and responses are size-capped; SSE
-// subscriptions clean up when the socket closes.
-import { qs, truncate } from './util.js'
-import { newScanId } from './progress.js'
+// 客户端页面使用的 HTTP 路由（/audit-lens/api）。每条路由都要求已认证的
+// owner Peer；请求体与响应有大小上限；错误带稳定 code。
+import { truncate } from './util.js'
 
 const PREFIX = '/audit-lens/api'
-const MAX_BODY = 16 * 1024
+const MAX_BODY = 64 * 1024
 const MAX_RESPONSE = 2 * 1024 * 1024
 
 /** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} body */
@@ -24,19 +22,19 @@ export function readJson(req, maxBytes = MAX_BODY) {
     let size = 0
     req.on('data', (chunk) => {
       size += chunk.length
-      if (size > maxBytes) { reject(Object.assign(new Error('request body too large'), { code: 'AUDIT_BODY_TOO_LARGE' })); req.destroy(); return }
+      if (size > maxBytes) { reject(Object.assign(new Error('请求体过大'), { code: 'AUDIT_BODY_TOO_LARGE' })); req.destroy(); return }
       chunks.push(chunk)
     })
     req.on('end', () => {
       if (chunks.length === 0) return resolve({})
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(Object.assign(new Error('request body is not valid JSON'), { code: 'AUDIT_BAD_JSON' })) }
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(Object.assign(new Error('请求体不是合法 JSON'), { code: 'AUDIT_BAD_JSON' })) }
     })
     req.on('error', reject)
   })
 }
 
 /**
- * Register all routes.
+ * 注册全部路由。
  * @param {any} ctx @param {import('./service.js').AuditService} service
  * @returns {() => void} disposer
  */
@@ -54,164 +52,82 @@ export function registerRoutes(ctx, service) {
 
   const handler = async (req, res, peer) => {
     try {
-      if (!peer || peer.principal?.kind !== 'owner') return json(res, 403, { error: 'forbidden', message: 'AuditLens data is available to the owner only' })
+      if (!peer || peer.principal?.kind !== 'owner') return json(res, 403, { error: 'forbidden', message: '审计数据仅对所有者开放' })
       const url = new URL(req.url ?? '/', 'http://audit-lens.local')
       const route = url.pathname.slice(PREFIX.length) || '/'
       const method = req.method ?? 'GET'
       const session = url.searchParams.get('session') ?? undefined
-      if (route === '/events' && method === 'GET') {
-        if (!session) return json(res, 400, { error: 'missing session' })
-        service.bus.subscribe(session, res, Number.parseInt(req.headers['last-event-id'] ?? '0', 10) || 0)
-        return
-      }
       if (route === '/health') return json(res, 200, { ok: true, degraded: service.storeRoot.degraded, version: service.version })
       if (route === '/status' && method === 'GET') {
-        if (!session) return json(res, 400, { error: 'missing session' })
+        if (!session) return json(res, 400, { error: 'missing-session', message: '缺少 session 参数' })
         const cwd = await cwdFor(session)
-        const ws = await service.workspace(cwd)
-        const state = service.sessionState(session)
-        const last = (state?.lastScanId ? ws.store.getScan(state.lastScanId) : undefined) ?? ws.store.latestScan()
-        const triage = service.triageCounts(ws)
-        return json(res, 200, {
-          active: service.bus.activeFor(session) ? service.bus.snapshotOf(service.bus.activeFor(session)) : null,
-          last: last ? { scanId: last.scanId, status: last.status, endedAt: last.endedAt, files: last.files, counts: last.counts, findings: last.findings, suppressed: last.suppressed, scope: last.scope, suggestedSkills: last.suggestedSkills ?? [], notes: last.notes ?? [] } : null,
-          triage,
-          strict: service.isStrict(session),
-          cwd,
-          degraded: service.storeRoot.degraded,
-        })
-      }
-      if (route === '/active' && method === 'GET') {
-        if (!session) return json(res, 400, { error: 'missing session' })
-        const active = service.bus.activeFor(session)
-        return json(res, 200, { active: active ? service.bus.snapshotOf(active) : null })
-      }
-      if (route === '/run' && method === 'POST') {
-        // The panel's own entry point: it starts the same service method as the
-        // tools and /audit, but returns as soon as the scan is on the progress
-        // bus, so a UI run never appends a command or tool row to the Session.
-        if (!session) return json(res, 400, { error: 'missing session' })
-        const body = await readJson(req, 4096)
-        const scope = typeof body.scope === 'string' ? body.scope : 'workspace'
-        if (!['workspace', 'changed', 'git-diff'].includes(scope)) {
-          return json(res, 400, { error: 'bad-scope', message: `scope "${scope}" cannot be started from the panel` })
-        }
-        if (service.bus.activeFor(session)) {
-          return json(res, 409, { error: 'scan-running', message: 'A scan is already running for this session.' })
-        }
-        const cwd = await cwdFor(session)
-        const agent = ctx.get('agents')?.get?.(session) ?? { id: session }
-        const scanId = newScanId()
-        let failure
-        let settled = false
-        void service.run({
-          agent,
-          cwd,
-          scope,
-          scanId,
-          path: typeof body.path === 'string' ? body.path : undefined,
-          base: typeof body.base === 'string' ? body.base : undefined,
-          rules: Array.isArray(body.rules) ? body.rules.filter(rule => typeof rule === 'string') : undefined,
-          // A UI run never launches the external binary: that needs the explicit
-          // approval the tool path asks for.
-          external: false,
-          trigger: 'ui',
-        }).catch((error) => { failure = error }).finally(() => { settled = true })
-        // Wait until the scan registers on the progress bus (usually the next
-        // tick) so the response names a scan whose stream is already live.
-        let started = false
-        for (let i = 0; i < 150; i++) {
-          if (service.bus.active.has(scanId)) { started = true; break }
-          if (settled) break
-          await new Promise((resolve) => setTimeout(resolve, 20))
-        }
-        if (failure && !started) {
-          const message = failure instanceof Error ? failure.message : String(failure)
-          return json(res, 500, { error: failure?.code ?? 'AUDIT_RUN_FAILED', message: truncate(message, 400) })
-        }
-        return json(res, 202, { scanId, scope })
+        const status = await service.statusFor(session, cwd)
+        return json(res, 200, status)
       }
       if (route === '/findings' && method === 'GET') {
-        if (!session) return json(res, 400, { error: 'missing session' })
+        if (!session) return json(res, 400, { error: 'missing-session', message: '缺少 session 参数' })
         const cwd = await cwdFor(session)
         const page = await service.listFindings({
-          cwd, scanId: url.searchParams.get('scan') ?? undefined, severity: url.searchParams.get('severity') ?? undefined,
+          cwd, auditId: url.searchParams.get('audit') ?? undefined, severity: url.searchParams.get('severity') ?? undefined,
           status: url.searchParams.get('status') ?? undefined, category: url.searchParams.get('category') ?? undefined,
           path: url.searchParams.get('path') ?? undefined, cursor: url.searchParams.get('cursor') ?? undefined,
           limit: Number(url.searchParams.get('limit') ?? 50) || 50, floor: url.searchParams.get('floor') ?? service.config.severityFloor,
         })
         return json(res, 200, { items: page.items.map(publicFinding), nextCursor: page.nextCursor, total: page.total })
       }
-      if (route === '/skills' && method === 'GET') {
-        if (!session) return json(res, 400, { error: 'missing session' })
-        const cwd = await cwdFor(session)
-        const ws = await service.workspace(cwd)
-        const scan = ws.store.getScan(url.searchParams.get('scan') ?? '') ?? ws.store.latestScan()
-        return json(res, 200, { skills: scan?.suggestedSkills ?? [], trusted: service.config.skills.trustedRoots?.includes(cwd) ?? false })
-      }
-      if (route === '/cancel' && method === 'POST') {
-        const body = await readJson(req, 4096)
-        const scanId = typeof body.scanId === 'string' ? body.scanId : ''
-        if (!scanId) return json(res, 400, { error: 'missing scanId' })
-        const active = service.bus.active.get(scanId)
-        if (!active) return json(res, 409, { error: 'not-running', message: 'The scan already finished.' })
-        if (session && active.sessionId !== session) return json(res, 403, { error: 'forbidden', message: 'The scan belongs to another session.' })
-        const ok = service.cancel(scanId)
-        return json(res, ok ? 200 : 409, { ok })
-      }
       if (route === '/triage' && method === 'POST') {
         const body = await readJson(req)
-        if (typeof body.fingerprint !== 'string' || typeof body.status !== 'string') return json(res, 400, { error: 'fingerprint and status are required' })
-        if (!session) return json(res, 400, { error: 'missing session' })
+        if (typeof body.fingerprint !== 'string' || typeof body.status !== 'string') return json(res, 400, { error: 'bad-request', message: 'fingerprint 与 status 必填' })
+        if (!session) return json(res, 400, { error: 'missing-session', message: '缺少 session 参数' })
         const cwd = await cwdFor(session)
         const r = await service.triage({ cwd, fingerprint: body.fingerprint, status: body.status, note: body.note, severity: body.severity, expiresAt: body.expiresAt, author: 'user' })
         return json(res, 200, { updated: publicFinding(r.updated), counts: r.counts })
       }
       if (route === '/report' && method === 'POST') {
         const body = await readJson(req)
-        if (!session) return json(res, 400, { error: 'missing session' })
+        if (!session) return json(res, 400, { error: 'missing-session', message: '缺少 session 参数' })
         const cwd = await cwdFor(session)
-        const r = await service.report({ cwd, scanId: body.scanId, format: body.format ?? 'markdown', outputPath: body.outputPath })
-        return json(res, 200, { path: r.path, written: r.written, bytes: r.bytes, inline: r.written ? undefined : truncate(r.inline ?? '', 60000), reason: r.reason, summary: r.summary })
+        const r = await service.report({ cwd, auditId: body.auditId, format: body.format ?? 'markdown', outputPath: body.outputPath })
+        return json(res, 200, { path: r.path, written: r.written, bytes: r.bytes, inline: r.written ? undefined : truncate(r.inline ?? '', 120000), reason: r.reason, summary: r.summary })
       }
       if (route === '/mode' && method === 'POST') {
         const body = await readJson(req, 1024)
-        if (!session) return json(res, 400, { error: 'missing session' })
-        if (typeof body.strict !== 'boolean') return json(res, 400, { error: 'strict (boolean) is required' })
+        if (!session) return json(res, 400, { error: 'missing-session', message: '缺少 session 参数' })
+        if (typeof body.strict !== 'boolean') return json(res, 400, { error: 'bad-request', message: 'strict（布尔值）必填' })
         await service.setStrict(session, body.strict)
         return json(res, 200, { strict: body.strict })
       }
       if (route === '/config' && method === 'GET') {
         const c = service.config
-        return json(res, 200, { config: { rulesets: c.rulesets, severityFloor: c.severityFloor, autoScanOnEdit: c.autoScanOnEdit, concurrency: c.concurrency, maxFiles: c.maxFiles, maxFileBytes: c.maxFileBytes, reportDir: c.reportDir, external: { backend: c.external.backend, semgrepPath: c.external.segrepPath, semgrepConfig: c.external.segrepConfig }, skills: { suggest: c.skills.suggest, allowProjectSkills: c.skills.allowProjectSkills, trustedRoots: c.skills.trustedRoots } }, rules: await service.rulesInfo(session ? await cwdFor(session) : process.cwd()), busy: service.bus.active.size > 0 })
+        return json(res, 200, {
+          config: { severityFloor: c.severityFloor, reportDir: c.reportDir, skills: { suggest: c.skills.suggest, allowProjectSkills: c.skills.allowProjectSkills, trustedRoots: c.skills.trustedRoots } },
+          degraded: service.storeRoot.degraded,
+        })
       }
       if (route === '/config' && method === 'POST') {
         const body = await readJson(req)
         const patch = body?.config
-        if (!patch || typeof patch !== 'object') return json(res, 400, { error: 'config object is required' })
-        if (service.bus.active.size > 0) return json(res, 409, { error: 'scan-running', message: 'A scan is running; cancel it before changing configuration, which reloads the plugin.' })
+        if (!patch || typeof patch !== 'object') return json(res, 400, { error: 'bad-request', message: 'config 对象必填' })
         const editor = ctx.get('configEditor')
         const entry = ctx.fiber?.entry
-        if (!editor || !entry) return json(res, 503, { error: 'config-unavailable', message: 'Configuration cannot be saved in this profile.' })
-        const allowed = ['rulesets', 'severityFloor', 'autoScanOnEdit', 'concurrency', 'maxFiles', 'maxFileBytes', 'reportDir']
+        if (!editor || !entry) return json(res, 503, { error: 'config-unavailable', message: '当前 profile 无法保存配置' })
+        const allowed = ['severityFloor', 'reportDir']
         await editor.edit(entry, (current) => {
           const next = { ...current }
           for (const key of allowed) if (key in patch) next[key] = patch[key]
-          if (patch.external && typeof patch.external === 'object') next.external = { ...(current.external ?? {}), ...patch.external }
           if (patch.skills && typeof patch.skills === 'object') next.skills = { ...(current.skills ?? {}), ...patch.skills }
           return next
         })
-        return json(res, 200, { saved: true, note: 'AuditLens reloads with the new configuration.' })
+        return json(res, 200, { saved: true, note: 'AuditLens 会按新配置重新加载。' })
       }
       return json(res, 404, { error: 'not-found', route })
     } catch (error) {
       const code = error?.code ?? 'AUDIT_HTTP_ERROR'
       const message = error instanceof Error ? error.message : String(error)
       if (code === 'AUDIT_BODY_TOO_LARGE' || code === 'AUDIT_BAD_JSON') return json(res, 400, { error: code, message })
-      if (code === 'AUDIT_FINDING_NOT_FOUND') return json(res, 404, { error: code, message })
-      if (code === 'AUDIT_NOTE_REQUIRED' || code === 'AUDIT_EXPIRY_REQUIRED' || code === 'AUDIT_BAD_STATUS' || code === 'AUDIT_BAD_TRANSITION' || code === 'AUDIT_BAD_PATH' || code === 'AUDIT_BAD_FORMAT') return json(res, 422, { error: code, message })
-      if (code === 'AUDIT_NO_SCAN') return json(res, 404, { error: code, message })
-      if (res.headersSent) { try { res.end() } catch { /* ignore */ } return }
+      if (code === 'AUDIT_FINDING_NOT_FOUND' || code === 'AUDIT_NO_AUDIT') return json(res, 404, { error: code, message })
+      if (code === 'AUDIT_NOTE_REQUIRED' || code === 'AUDIT_EXPIRY_REQUIRED' || code === 'AUDIT_BAD_STATUS' || code === 'AUDIT_BAD_TRANSITION' || code === 'AUDIT_BAD_PATH' || code === 'AUDIT_BAD_FORMAT' || code === 'AUDIT_BAD_ARGUMENT') return json(res, 422, { error: code, message })
+      if (res.headersSent) { try { res.end() } catch { /* 忽略 */ } return }
       return json(res, 500, { error: code, message: truncate(message, 400) })
     }
   }
@@ -220,6 +136,6 @@ export function registerRoutes(ctx, service) {
 }
 
 function publicFinding(f) {
-  const { scanIds, createdAt, updatedAt, triageAuthor, suppressedBy, ...rest } = f
+  const { auditIds, createdAt, updatedAt, triageAuthor, ...rest } = f
   return rest
 }

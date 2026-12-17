@@ -2,14 +2,15 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fingerprintOf, dedupeFindings, normalizeWindow } from '../src/fingerprint.js'
 import { parseInlineDisables, isInlineDisabled, parseIgnoreFile, matchIgnore } from '../src/ignore.js'
-import { globToRegExp, matchAny, parseYamlSubset, languageOf, looksBinary } from '../src/util.js'
-import { maskSecret, buildSnippet } from '../src/redact.js'
+import { globToRegExp, matchAny, parseYamlSubset, languageOf } from '../src/util.js'
+import { maskSecret, maskTokens, sanitizeCode } from '../src/redact.js'
+import { normalizeCallChain, normalizeCategory, normalizeSeverity, normalizeConfidence, clampText, ruleIdFor } from '../src/findings.js'
 
 test('fingerprint survives line drift and re-formatting but not code changes', () => {
-  const a = fingerprintOf('src/a.js', 'r1', ['const x = 1', 'exec(cmd + input)', 'return x'])
-  const b = fingerprintOf('src/a.js', 'r1', ['const  x = 1  ', '  exec(cmd + input)  ;', '', 'return x'])
-  const c = fingerprintOf('src/a.js', 'r1', ['const x = 1', 'exec(cmd, input)', 'return x'])
-  const d = fingerprintOf('src/b.js', 'r1', ['const x = 1', 'exec(cmd + input)', 'return x'])
+  const a = fingerprintOf('src/a.js', 'llm-injection', ['const x = 1', 'exec(cmd + input)', 'return x'])
+  const b = fingerprintOf('src/a.js', 'llm-injection', ['const  x = 1  ', '  exec(cmd + input)  ;', '', 'return x'])
+  const c = fingerprintOf('src/a.js', 'llm-injection', ['const x = 1', 'exec(cmd, input)', 'return x'])
+  const d = fingerprintOf('src/b.js', 'llm-injection', ['const x = 1', 'exec(cmd + input)', 'return x'])
   assert.equal(a, b)
   assert.notEqual(a, c)
   assert.notEqual(a, d)
@@ -34,12 +35,12 @@ test('inline disable directives', () => {
   const lines = [
     '// audit-lens-disable-next-line',
     'const a = 1',
-    'exec(x) // audit-lens-disable-line js-cmd-injection-exec',
+    'exec(x) // audit-lens-disable-line llm-injection',
     'const b = 2',
   ]
   const d = parseInlineDisables(lines)
   assert.equal(isInlineDisabled(d, 2, 'any-rule'), true)
-  assert.equal(isInlineDisabled(d, 3, 'js-cmd-injection-exec'), true)
+  assert.equal(isInlineDisabled(d, 3, 'llm-injection'), true)
   assert.equal(isInlineDisabled(d, 3, 'other'), false)
   assert.equal(isInlineDisabled(d, 4, 'other'), false)
 })
@@ -49,7 +50,7 @@ test('ignore.yml entries, globs and expiry', () => {
     '# fixtures',
     "ignore:",
     "  - path: 'test/**'",
-    '    rule: secret-password-assignment',
+    '    rule: llm-secrets',
     '    reason: fixture credentials',
     "  - path: '**/*_mock.go'",
     '    expires: 2000-01-01',
@@ -57,7 +58,7 @@ test('ignore.yml entries, globs and expiry', () => {
   const { entries, error } = parseIgnoreFile(text)
   assert.equal(error, undefined)
   assert.equal(entries.length, 2)
-  assert.equal(matchIgnore({ file: 'test/a.js', ruleId: 'secret-password-assignment' }, entries, Date.now()).ignore?.reason, 'fixture credentials')
+  assert.equal(matchIgnore({ file: 'test/a.js', ruleId: 'llm-secrets' }, entries, Date.now()).ignore?.reason, 'fixture credentials')
   assert.equal(matchIgnore({ file: 'test/a.js', ruleId: 'other' }, entries, Date.now()).ignore, undefined)
   assert.equal(matchIgnore({ file: 'src/x_mock.go', ruleId: 'r' }, entries, Date.now()).expired?.path, '**/*_mock.go')
   assert.equal(matchIgnore({ file: 'src/x_mock.go', ruleId: 'r' }, entries, Date.now()).ignore, undefined)
@@ -97,26 +98,45 @@ test('glob matching', () => {
   assert.equal(matchAny(['**/*.js', '!**/keep.js'], 'src/other.js'), true)
 })
 
-test('languageOf and looksBinary', () => {
+test('languageOf', () => {
   assert.equal(languageOf('src/a.tsx'), 'typescript')
   assert.equal(languageOf('.github/workflows/ci.yml'), 'github-actions')
   assert.equal(languageOf('Dockerfile.prod'), 'dockerfile')
   assert.equal(languageOf('docker-compose.yml'), 'compose')
   assert.equal(languageOf('.env.local'), 'env')
   assert.equal(languageOf('x.unknownext'), 'plaintext')
-  assert.equal(looksBinary('plain text'), false)
-  assert.equal(looksBinary('\u0000\u0001\u0002'), true)
 })
 
 test('secret masking never leaves the credential intact', () => {
   const line = 'const AWS_KEY = "AKIAIOSFODNN7EXAMPLE"; const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"'
-  const snippet = buildSnippet(line.split('\n'), 1, 'AKIAIOSFODNN7EXAMPLE', 'secrets')
-  assert.equal(snippet.includes('AKIAIOSFODNN7EXAMPLE'), false)
-  assert.equal(snippet.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), false)
-  assert.match(snippet, /^> .*AKIA…/)
+  const masked = sanitizeCode(line)
+  assert.equal(masked.includes('AKIAIOSFODNN7EXAMPLE'), false)
+  assert.equal(masked.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), false)
+  assert.equal(maskTokens('exec(cmd + input)'), 'exec(cmd + input)')
   assert.equal(maskSecret('short'), '***')
-  const code = buildSnippet(['a', 'exec(cmd + x)', 'b'], 2, 'exec', 'injection')
-  assert.equal(code, 'a\n> exec(cmd + x)\nb')
+})
+
+test('finding model normalization', () => {
+  assert.equal(normalizeCategory('SQL injection'), 'injection')
+  assert.equal(normalizeCategory('sqli'), 'injection')
+  assert.equal(normalizeCategory(''), 'other')
+  assert.equal(ruleIdFor('XSS'), 'llm-xss')
+  assert.equal(normalizeSeverity('HIGH'), 'high')
+  assert.equal(normalizeSeverity('nope'), 'medium')
+  assert.equal(normalizeConfidence('low'), 'low')
+  assert.equal(normalizeConfidence(undefined), 'medium')
+  assert.equal(clampText('abcdef', 4), 'abcd')
+})
+
+test('call chain normalization', () => {
+  const ok = normalizeCallChain([{ file: 'a.js', line: 3, symbol: 'handler' }, 'db.query(x)'], { defaultFile: 'a.js' })
+  assert.equal(ok.error, undefined)
+  assert.equal(ok.steps.length, 2)
+  assert.equal(ok.steps[1].file, 'a.js')
+  assert.match(normalizeCallChain([], {}).error ?? '', /调用链/)
+  assert.match(normalizeCallChain([{ line: 0 }], { defaultFile: 'a.js' }).error ?? '', /line/)
+  assert.match(normalizeCallChain([{}], {}).error ?? '', /至少/)
+  assert.match(normalizeCallChain([{ file: 'a.js' }, { file: 'b.js' }], { maxSteps: 1 }).error ?? '', /最多/)
 })
 
 test('normalizeWindow drops noise', () => {

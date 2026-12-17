@@ -1,59 +1,86 @@
-// AuditService: the single implementation behind the tools, the commands and
-// the HTTP routes. Every caller goes through the same methods, so results and
-// failure reasons are identical whichever entry point the user chose.
-import { readdir, readFile } from 'node:fs/promises'
+// AuditService：工具、命令与 HTTP 路由共用的唯一实现。
+// 漏洞分析由调用方（LLM）阅读代码完成；本服务负责登记、去重、抑制、
+// 复核状态、审计记录与中文报告，任何入口得到的结果与错误都一致。
+import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { join, posix } from 'node:path'
-import { loadRules, DEFAULT_RULESETS, PACKS } from './rules/index.js'
-import { runScan, ScanCache } from './scan.js'
-import { ProgressBus, newScanId } from './progress.js'
 import { openStore, WorkspaceStore, STATUSES } from './store.js'
-import { parseIgnoreFile } from './ignore.js'
+import { parseIgnoreFile, matchIgnore, parseInlineDisables, isInlineDisabled } from './ignore.js'
 import { renderMarkdown, renderSarif, renderHtml, REPORT_MAX_BYTES } from './report.js'
 import { suggestSkills, registerProjectSkills, registerPlaybook } from './skills.js'
-import { semgrepConfigured, runSemgrep } from './external.js'
-import { parseYamlSubset, sha256, normalizePath, matchAny, clamp, formatMs } from './util.js'
+import {
+  SEVERITIES, SEVERITY_RANK, CONFIDENCE, normalizeCategory, ruleIdFor, normalizeCallChain, cleanText, clampText,
+} from './findings.js'
+import { sanitizeCode, maskTokens } from './redact.js'
+import { fingerprintOf } from './fingerprint.js'
+import { sha256, normalizePath, clamp, formatMs, languageOf } from './util.js'
 
-const SEV_RANK = { critical: 5, high: 4, medium: 3, low: 2, info: 1 }
-const DEFAULT_EXCLUDES = ['**/node_modules/**', '**/dist/**', '**/build/**', '**/out/**', '**/coverage/**', '**/.next/**', '**/.nuxt/**', '**/.venv/**', '**/venv/**', '**/__pycache__/**', '**/target/**', '**/vendor/**', '**/*.min.js', '**/*.map', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lock', '**/poetry.lock', '**/go.sum', '**/composer.lock', '**/Gemfile.lock', '**/Cargo.lock', '**/uv.lock']
 const PAGE_DEFAULT = 50
 const PAGE_MAX = 200
-const TOP_DEFAULT = 20
-const TOP_MAX = 50
+const REPORT_FORMATS = ['markdown', 'md', 'sarif', 'html']
+const MAX_INLINE_CHECK_BYTES = 1024 * 1024
 
 /** @param {number} rank */
-const rankOf = (sev) => SEV_RANK[sev] ?? 0
+const rankOf = (sev) => SEVERITY_RANK[sev] ?? 0
 
-/** Apply defaults and validate a raw config (fail loud). @param {any} raw */
+/** 空的严重度计数。 */
+export function emptyCounts() {
+  return { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
+}
+
+/** 应用默认值并校验原始配置（失败即抛错）。 @param {any} raw */
 export function resolveConfig(raw = {}) {
   const cfg = { ...raw }
-  cfg.rulesets = Array.isArray(cfg.rulesets) && cfg.rulesets.length > 0 ? cfg.rulesets.map(String) : [...DEFAULT_RULESETS]
-  for (const r of cfg.rulesets) if (!PACKS[r]) throw new Error(`audit-lens: unknown ruleset "${r}" (available: ${Object.keys(PACKS).join(', ')})`)
-  cfg.customRulesDir = typeof cfg.customRulesDir === 'string' && cfg.customRulesDir ? cfg.customRulesDir : '.audit-lens/rules'
-  cfg.ignoreFile = typeof cfg.ignoreFile === 'string' && cfg.ignoreFile ? cfg.ignoreFile : '.audit-lens/ignore.yml'
-  cfg.include = Array.isArray(cfg.include) && cfg.include.length > 0 ? cfg.include.map(String) : ['**/*']
-  // User excludes add to the built-in defaults (dependencies, build output, lockfiles).
-  cfg.exclude = [...DEFAULT_EXCLUDES, ...(Array.isArray(cfg.exclude) ? cfg.exclude.map(String) : [])]
-  cfg.maxFileBytes = Number.isFinite(cfg.maxFileBytes) ? cfg.maxFileBytes : 1024 * 1024
-  cfg.maxFiles = Number.isFinite(cfg.maxFiles) ? Math.floor(cfg.maxFiles) : 20000
-  cfg.concurrency = clamp(Number.isFinite(cfg.concurrency) ? cfg.concurrency : 8, 1, 32)
-  cfg.severityFloor = SEV_RANK[cfg.severityFloor] ? cfg.severityFloor : 'low'
-  cfg.maxFindings = Number.isFinite(cfg.maxFindings) ? Math.floor(cfg.maxFindings) : 500
-  cfg.autoScanOnEdit = cfg.autoScanOnEdit === true
-  cfg.strictModeDefault = cfg.strictModeDefault === true
+  cfg.severityFloor = SEVERITY_RANK[cfg.severityFloor] ? cfg.severityFloor : 'low'
   cfg.reportDir = typeof cfg.reportDir === 'string' && cfg.reportDir ? cfg.reportDir : '.audit-lens/reports'
-  cfg.ruleBudgetMs = Number.isFinite(cfg.ruleBudgetMs) ? cfg.ruleBudgetMs : 50
-  cfg.totalTimeoutMs = Number.isFinite(cfg.totalTimeoutMs) ? cfg.totalTimeoutMs : 120000
-  cfg.external = { backend: 'none', semgrepPath: '', semgrepConfig: 'auto', timeoutMs: 120000, ...(cfg.external ?? {}) }
-  if (!['none', 'semgrep'].includes(cfg.external.backend)) throw new Error(`audit-lens: external.backend must be none|semgrep, got "${cfg.external.backend}"`)
+  cfg.ignoreFile = typeof cfg.ignoreFile === 'string' && cfg.ignoreFile ? cfg.ignoreFile : '.audit-lens/ignore.yml'
+  cfg.maxSnippetBytes = Number.isFinite(cfg.maxSnippetBytes) && cfg.maxSnippetBytes > 0 ? Math.floor(cfg.maxSnippetBytes) : 8192
+  cfg.maxCallChainSteps = clamp(Number.isFinite(cfg.maxCallChainSteps) ? Math.floor(cfg.maxCallChainSteps) : 20, 1, 50)
+  cfg.strictModeDefault = cfg.strictModeDefault === true
   cfg.skills = { suggest: true, maxHints: 8, include: [], exclude: [], bindings: {}, allowProjectSkills: false, projectSkillsDir: '.audit-lens/skills', trustedRoots: [], ...(cfg.skills ?? {}) }
   if (cfg.skills.maxHints < 0 || cfg.skills.maxHints > 20) throw new Error('audit-lens: skills.maxHints must be within [0,20]')
   if (cfg.skills.allowProjectSkills === true && !(Array.isArray(cfg.skills.trustedRoots) && cfg.skills.trustedRoots.every(r => typeof r === 'string' && r.startsWith('/')))) {
     throw new Error('audit-lens: skills.trustedRoots must be absolute paths when allowProjectSkills is on')
   }
-  cfg.progress = { throttleMs: 250, keepCompleted: 20, ...(cfg.progress ?? {}) }
-  if (cfg.progress.throttleMs < 100 || cfg.progress.throttleMs > 1000) throw new Error('audit-lens: progress.throttleMs must be within [100,1000]')
-  if (cfg.progress.keepCompleted < 1 || cfg.progress.keepCompleted > 200) throw new Error('audit-lens: progress.keepCompleted must be within [1,200]')
   return cfg
+}
+
+/** 参数错误：带稳定 code，供工具层转换成 ToolArgsError。 */
+function badArgument(message) {
+  return Object.assign(new Error(message), { code: 'AUDIT_BAD_ARGUMENT' })
+}
+
+/** 必填文本：去控制字符、限制长度，空值报错。 */
+function requiredText(value, field, maxBytes) {
+  if (typeof value !== 'string') throw badArgument(`${field} 必须是字符串`)
+  const text = clampText(value, maxBytes).trim()
+  if (text === '') throw badArgument(`${field} 不能为空`)
+  return text
+}
+
+/** 可选文本。 */
+function optionalText(value, field, maxBytes) {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value !== 'string') throw badArgument(`${field} 必须是字符串`)
+  return clampText(value, maxBytes).trim() || undefined
+}
+
+/**
+ * 把模型给出的路径归一化为工作区相对路径；绝对路径只要落在工作区内也接受。
+ * @param {string} raw @param {string} cwd
+ */
+function relativeFile(raw, cwd) {
+  if (typeof raw !== 'string' || raw.trim() === '') throw badArgument('file 不能为空')
+  let p = normalizePath(cleanText(raw).trim())
+  const root = normalizePath(cwd).replace(/\/+$/, '')
+  if (root && p.startsWith(root + '/')) p = p.slice(root.length + 1)
+  p = p.replace(/^(\.\/)+/, '')
+  const segments = p.split('/')
+  if (p.startsWith('/') || /^[A-Za-z]:\//.test(p) || segments.some(seg => seg === '..' || seg === '.')) {
+    throw badArgument(`file 必须是工作区内的相对路径，收到 "${raw}"`)
+  }
+  if (p === '') throw badArgument('file 不能为空')
+  return p
 }
 
 export class AuditService {
@@ -64,21 +91,15 @@ export class AuditService {
     this.config = resolveConfig(config)
     this.version = version
     this.logger = logger
-    this.bus = new ProgressBus(this.config.progress)
-    this.cache = new ScanCache(2000)
-    /** @type {Map<string, { store: WorkspaceStore, rules: any[], ruleErrors: string[], ruleSetVersion: string, ignoreEntries: IgnoreEntry[], ignoreError?: string }>} */
+    /** @type {Map<string, { store: WorkspaceStore, ignoreEntries: any[], ignoreError?: string }>} */
     this.workspaces = new Map()
-    /** @type {Map<string, AbortController>} */
-    this.controllers = new Map()
-    /** @type {Map<string, { timer: NodeJS.Timeout, files: Set<string> }>} */
-    this.incremental = new Map()
     /** @type {any} */
     this.storeRoot = undefined
     this.playbook = playbook
     this.disposed = false
   }
 
-  /** Open the process-wide store and register the skills. */
+  /** 打开进程级存储并注册技能。 */
   async init() {
     const storageDomain = this.ctx.get('storageDomain')
     const fallbackDir = this.fallbackDir ?? join(process.cwd(), '.audit-lens', 'db')
@@ -91,11 +112,6 @@ export class AuditService {
 
   async dispose() {
     this.disposed = true
-    for (const ac of this.controllers.values()) ac.abort()
-    this.controllers.clear()
-    for (const entry of this.incremental.values()) clearTimeout(entry.timer)
-    this.incremental.clear()
-    this.bus.dispose()
     this._playbookDisposer?.()
     this._projectDisposer?.()
     if (this.storeRoot) await this.storeRoot.close?.()
@@ -104,56 +120,23 @@ export class AuditService {
   /** @param {string} cwd */
   workspaceKey(cwd) { return sha256(normalizePath(cwd)).slice(0, 12) }
 
-  /**
-   * Load rules for a workspace (built-in packs + `.audit-lens/rules/*.yml`).
-   * @param {string} cwd
-   */
-  async loadRulesFor(cwd) {
-    const custom = []
-    const errors = []
-    const dir = normalizePath(this.config.customRulesDir).replace(/^\/+/, '')
-    try {
-      const names = await readdir(join(cwd, dir))
-      for (const name of names.sort()) {
-        if (!/\.ya?ml$/i.test(name)) continue
-        try {
-          const text = await readFile(join(cwd, dir, name), 'utf8')
-          if (text.length > 256 * 1024) { errors.push(`${dir}/${name}: file exceeds 256 KiB`); continue }
-          const { value, error } = parseYamlSubset(text)
-          if (error) { errors.push(`${dir}/${name}: ${error}`); continue }
-          const list = Array.isArray(value) ? value : Array.isArray(value?.rules) ? value.rules : [value]
-          for (const [i, raw] of list.entries()) custom.push({ raw, origin: `${dir}/${name}[${i}]` })
-        } catch (error) {
-          errors.push(`${dir}/${name}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-      }
-    } catch { /* no custom rules directory */ }
-    const loaded = loadRules({ rulesets: this.config.rulesets, custom })
-    const allErrors = [...errors, ...loaded.errors]
-    const selected = new Set(this.config.rulesets)
-    for (const e of allErrors) this.logger.warn(`[audit-lens] ${e}`)
-    return { rules: loaded.rules, ruleErrors: allErrors, ruleSetVersion: loaded.version, rulesets: [...selected] }
-  }
-
   /** @param {string} cwd */
   async workspace(cwd) {
     const key = this.workspaceKey(cwd)
     let ws = this.workspaces.get(key)
     if (!ws) {
       const store = new WorkspaceStore(this.storeRoot, key)
-      const rules = await this.loadRulesFor(cwd)
-      ws = { key, store, ...rules, ignoreEntries: [], ignoreError: undefined }
+      ws = { key, store, ignoreEntries: [], ignoreError: undefined }
+      await this.loadIgnore(ws, cwd)
       this.workspaces.set(key, ws)
     }
     return ws
   }
 
-  /** Reload rules and the ignore file for a workspace. @param {string} cwd */
+  /** 重新读取 `.audit-lens/ignore.yml`。 @param {string} cwd */
   async reloadWorkspace(cwd) {
     const ws = await this.workspace(cwd)
-    Object.assign(ws, await this.loadRulesFor(cwd))
     await this.loadIgnore(ws, cwd)
-    this.cache.map.clear()
     return ws
   }
 
@@ -189,109 +172,178 @@ export class AuditService {
     return state?.strict === true || (state?.strict === undefined && this.config.strictModeDefault)
   }
 
-  /** @param {string} scanId */
-  cancel(scanId) {
-    const ac = this.controllers.get(scanId)
-    if (!ac) return false
-    const ok = this.bus.cancel(scanId, 'user')
-    ac.abort()
-    return ok
+  /** 取得当前会话进行中的审计记录，没有则创建一条。 */
+  async ensureAudit(ws, { sessionId, cwd, model }) {
+    const latest = ws.store.latestAudit()
+    if (latest && latest.status === 'in_progress' && (latest.sessionId ?? 'headless') === (sessionId ?? 'headless')) return latest
+    const now = Date.now()
+    const audit = {
+      auditId: `audit-${randomUUID()}`,
+      sessionId,
+      workspaceKey: ws.key,
+      cwd,
+      status: 'in_progress',
+      model,
+      startedAt: now,
+      updatedAt: now,
+      findings: 0,
+      counts: emptyCounts(),
+      suppressed: 0,
+      notes: [],
+      suggestedSkills: [],
+    }
+    await ws.store.putAudit(audit)
+    const state = this.sessionState(sessionId) ?? { sessionId }
+    await this.storeRoot.tables.sessionState.put(sessionId, {
+      ...state,
+      sessionId,
+      strict: state.strict ?? this.config.strictModeDefault,
+      workspaceKey: ws.key,
+      cwd,
+      lastAuditId: audit.auditId,
+      updatedAt: now,
+    })
+    return audit
   }
 
-  /** @param {string} sessionId */
-  activeFor(sessionId) { return this.bus.activeFor(sessionId) }
-  /** @param {string} sessionId */
-  lastFor(sessionId) { return this.bus.lastFor(sessionId) }
-
   /**
-   * Run a scan. @param {{ agent: any, cwd: string, scope: string, path?: string, base?: string, rules?: string[], external?: boolean, signal: AbortSignal, trigger?: string, scanId?: string, onProgress?: Function }} params
+   * 登记一条经 LLM 阅读代码确认的漏洞。
+   * @param {{ agent?: any, cwd: string, input: any }} params
    */
-  async run(params) {
-    const { agent, cwd } = params
+  async record({ agent, cwd, input }) {
     const ws = await this.workspace(cwd)
     await this.loadIgnore(ws, cwd)
-    // A caller that started the scan from the UI already holds its id, so the
-    // progress stream can be followed from the first frame.
-    const scanId = params.scanId ?? newScanId()
-    const ac = new AbortController()
-    const signal = params.signal ? AbortSignal.any([params.signal, ac.signal]) : ac.signal
-    this.controllers.set(scanId, ac)
+    const normalized = this.normalizeInput(input, cwd)
     const sessionId = agent?.id ?? 'headless'
-    // One live scan per session: a new one supersedes the previous.
-    const previous = this.bus.activeFor(sessionId)
-    if (previous && previous.scanId !== scanId) this.cancel(previous.scanId)
-    const prior = new Map()
-    for (const f of ws.store.findings()) prior.set(f.fingerprint, f)
-    const rulesKey = params.rules?.join(',')
-    const rules = selectRules(ws.rules, params.rules)
-    const startedAt = Date.now()
-    const timeout = AbortSignal.timeout(this.config.totalTimeoutMs)
-    const result = await runScan({
-      fs: this.ctx.fs,
-      config: { ...this.config, cwd, ruleSetVersion: ws.ruleSetVersion },
-      rules,
-      rulesKey,
-      bus: this.bus,
-      scanId,
-      sessionId,
-      scope: params.scope,
-      path: params.path,
-      base: params.base,
-      signal: AbortSignal.any([signal, timeout]),
-      cache: this.cache,
-      workspaceChanges: this.ctx.get('workspaceChanges') ? async (sid) => {
-        const changes = this.ctx.get('workspaceChanges')
-        const events = agent?.session?.snapshotEvents?.() ?? []
-        const last = [...events].reverse().find(e => e.type === 'workspace/changes')
-        if (!last) return []
-        const summary = changes.summary(sid, last.seq)
-        return summary?.files ?? []
-      } : undefined,
-      external: runSemgrep,
-      externalEnabled: params.external === true || (params.external === undefined && semgrepConfigured(this.config) && (params.scope === 'workspace' || params.scope === 'dir')),
-      workspaceKey: ws.key,
-      ignoreEntries: ws.ignoreEntries,
-      suppressions: { get: (fp) => ws.store.getSuppression(fp) },
-      prior,
-      suggest: async (context) => {
-        try {
-          return await suggestSkills({ skills: this.ctx.get('skills'), cwd, agent, languages: [...context.languages], frameworks: context.frameworks, categories: [...context.categories], config: this.config })
-        } catch { return [] }
-      },
-    })
-    this.controllers.delete(scanId)
-    if (result.failed) {
-      await ws.store.putScan(result.scan)
-      throw Object.assign(new Error(result.scan.error ?? 'scan failed'), { code: result.errorCode })
+    const model = agent?.options?.provider && agent?.options?.model ? `${agent.options.provider}/${agent.options.model}` : undefined
+    const audit = await this.ensureAudit(ws, { sessionId, cwd, model })
+    const now = Date.now()
+
+    const suppressed = await this.suppressionFor(ws, cwd, normalized)
+    if (suppressed) {
+      audit.suppressed = (audit.suppressed ?? 0) + 1
+      audit.updatedAt = now
+      await ws.store.putAudit(audit)
+      return { auditId: audit.auditId, finding: undefined, suppressed, counts: this.auditCounts(ws, audit.auditId) }
     }
-    if (result.scan.status === 'cancelled' && result.findings.length === 0) {
-      await ws.store.putScan(result.scan)
-      return { ...result, ws, persisted: false }
+
+    const existing = ws.store.getFinding(normalized.fingerprint)
+    const finding = {
+      ...normalized,
+      auditId: audit.auditId,
+      status: existing?.status ?? 'open',
+      note: existing?.note,
+      expiresAt: existing?.expiresAt,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      auditIds: [...new Set([...(existing?.auditIds ?? []), audit.auditId])].slice(-50),
     }
-    // Persist scan + findings (bounded by maxFindings, highest severity first).
-    const ordered = [...result.findings].sort((a, b) => rankOf(b.severity) - rankOf(a.severity) || a.file.localeCompare(b.file) || a.line - b.line)
-    const kept = ordered.slice(0, this.config.maxFindings)
-    for (const f of kept) await ws.store.putFinding(f)
-    const overflow = ordered.length - kept.length
-    if (overflow > 0) result.scan.notes.push({ code: 'max-findings', message: `${overflow} findings beyond maxFindings=${this.config.maxFindings} were not stored; narrow the scope or raise severity` })
-    await ws.store.putScan(result.scan)
-    const state = this.sessionState(sessionId)
-    if (state || sessionId !== 'headless') await this.storeRoot.tables.sessionState.put(sessionId, { sessionId, strict: state?.strict ?? this.config.strictModeDefault, workspaceKey: ws.key, cwd, lastScanId: scanId, updatedAt: Date.now() })
-    return { ...result, ws, persisted: true, stored: kept.length, overflow }
+    await ws.store.putFinding(finding)
+
+    const counts = this.auditCounts(ws, audit.auditId)
+    audit.counts = counts
+    audit.findings = Object.values(counts).reduce((a, b) => a + b, 0)
+    audit.updatedAt = now
+    if (this.config.skills.suggest) {
+      const suggested = await this.suggestFor(ws, { cwd, agent, finding })
+      if (suggested.length > 0) audit.suggestedSkills = suggested
+    }
+    await ws.store.putAudit(audit)
+    return { auditId: audit.auditId, finding, counts, suppressed: undefined }
+  }
+
+  /** 校验并归一化一条漏洞记录。 */
+  normalizeInput(input, cwd) {
+    const raw = /** @type {any} */ (input ?? {})
+    const file = relativeFile(raw.file, cwd)
+    const line = Number(raw.line)
+    if (!Number.isInteger(line) || line < 1) throw badArgument('line 必须是大于 0 的整数')
+    const endLine = raw.endLine === undefined || raw.endLine === null ? undefined : Number(raw.endLine)
+    if (endLine !== undefined && (!Number.isInteger(endLine) || endLine < line)) throw badArgument('endLine 不能小于 line')
+    const column = raw.column === undefined || raw.column === null ? undefined : Number(raw.column)
+    if (column !== undefined && (!Number.isInteger(column) || column < 1)) throw badArgument('column 必须是大于 0 的整数')
+    const severity = String(raw.severity ?? '').trim().toLowerCase()
+    if (!SEVERITIES.includes(severity)) throw badArgument(`severity 必须是 ${SEVERITIES.join(' / ')} 之一`)
+    const confidence = raw.confidence === undefined || raw.confidence === null ? 'medium' : String(raw.confidence).trim().toLowerCase()
+    if (!CONFIDENCE.includes(confidence)) throw badArgument(`confidence 必须是 ${CONFIDENCE.join(' / ')} 之一`)
+    const category = normalizeCategory(raw.category)
+    const ruleId = ruleIdFor(category)
+    const message = requiredText(raw.title ?? raw.message, 'title', 500)
+    const snippet = sanitizeCode(requiredText(raw.snippet, 'snippet', this.config.maxSnippetBytes))
+    const principle = maskTokens(requiredText(raw.principle, 'principle', 8000))
+    const chain = normalizeCallChain(raw.callChain, { maxSteps: this.config.maxCallChainSteps, defaultFile: file })
+    if (chain.error) throw badArgument(chain.error)
+    const callChain = chain.steps.map(step => (step.code ? { ...step, code: maskTokens(step.code) } : step))
+    const remediation = optionalText(raw.remediation, 'remediation', 4000)
+    const cwe = Array.isArray(raw.cwe) ? raw.cwe.map(x => String(x).trim()).filter(x => /^CWE-\d+$/i.test(x)).map(x => x.toUpperCase()).slice(0, 20) : []
+    const tags = Array.isArray(raw.tags) ? raw.tags.map(x => cleanText(x).trim()).filter(Boolean).slice(0, 20) : []
+    return {
+      fingerprint: fingerprintOf(file, ruleId, snippet.split('\n')),
+      ruleId,
+      severity,
+      confidence,
+      category,
+      file,
+      line,
+      endLine,
+      column,
+      snippet,
+      message,
+      principle,
+      callChain,
+      remediation,
+      cwe,
+      tags,
+    }
+  }
+
+  /** 内联指令与 ignore.yml 抑制。 */
+  async suppressionFor(ws, cwd, finding) {
+    const now = Date.now()
+    const ignore = matchIgnore(finding, ws.ignoreEntries, now)
+    if (ignore.ignore) return { kind: 'ignore', reason: ignore.ignore.reason || ignore.ignore.path }
+    const text = await this.readWorkspaceFile(cwd, finding.file)
+    if (text === undefined) return undefined
+    const disables = parseInlineDisables(text.split('\n'))
+    if (isInlineDisabled(disables, finding.line, finding.ruleId)) return { kind: 'inline', reason: 'audit-lens-disable 内联指令' }
+    return undefined
+  }
+
+  async readWorkspaceFile(cwd, rel) {
+    try {
+      const root = await this.ctx.fs.resolve(cwd, {})
+      const target = await this.ctx.fs.resolve(rel, { cwd })
+      if (!this.ctx.fs.contains(root, target)) return undefined
+      const info = await this.ctx.fs.stat(target, undefined)
+      if (info?.size !== undefined && info.size > MAX_INLINE_CHECK_BYTES) return undefined
+      return await this.ctx.fs.readText(target)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 某次审计记录的严重度计数。 */
+  auditCounts(ws, auditId) {
+    const counts = emptyCounts()
+    for (const f of ws.store.findings()) {
+      if (!(f.auditIds ?? [f.auditId]).includes(auditId)) continue
+      if (f.status === 'fixed') continue
+      counts[f.severity] = (counts[f.severity] ?? 0) + 1
+    }
+    return counts
   }
 
   /**
-   * Page through findings.
-   * @param {{ cwd: string, scanId?: string, severity?: string, status?: string, category?: string, path?: string, cursor?: string, limit?: number, includeSuppressed?: boolean }} query
+   * 分页查询漏洞。
+   * @param {{ cwd: string, auditId?: string, severity?: string, status?: string, category?: string, path?: string, cursor?: string, limit?: number, floor?: string }} query
    */
   async listFindings(query) {
     const ws = await this.workspace(query.cwd)
     const items = []
     const floor = rankOf(query.floor ?? this.config.severityFloor)
     const pathRe = query.path ? new RegExp('^' + normalizePath(query.path).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) : undefined
-    const all = [...ws.store.findings()]
-    for (const f of all) {
-      if (query.scanId && f.scanId !== query.scanId && !(f.scanIds ?? []).includes(query.scanId)) continue
+    for (const f of ws.store.findings()) {
+      if (query.auditId && !(f.auditIds ?? [f.auditId]).includes(query.auditId)) continue
       if (query.severity && f.severity !== query.severity) continue
       if (rankOf(f.severity) < floor) continue
       if (query.status && f.status !== query.status) continue
@@ -304,44 +356,50 @@ export class AuditService {
   }
 
   /**
-   * Apply a triage decision with state-machine validation.
+   * 记录复核决定（状态机校验）。
    * @param {{ cwd: string, fingerprint: string, status: string, note?: string, severity?: string, expiresAt?: string | number, author: string }} decision
    */
   async triage(decision) {
     const ws = await this.workspace(decision.cwd)
     const f = this.resolveFinding(ws, decision.fingerprint)
-    if (!f) throw Object.assign(new Error(`finding "${decision.fingerprint}" is not in the audit store for this workspace`), { code: 'AUDIT_FINDING_NOT_FOUND' })
+    if (!f) throw Object.assign(new Error(`漏洞 "${decision.fingerprint}" 不在当前工作区的审计记录中`), { code: 'AUDIT_FINDING_NOT_FOUND' })
     const status = decision.status
-    if (!STATUSES.includes(status)) throw Object.assign(new Error(`status must be one of ${STATUSES.join(', ')}`), { code: 'AUDIT_BAD_STATUS' })
-    if (status === 'fixed') throw Object.assign(new Error('"fixed" is assigned by a rescan, not manually; use confirmed/false_positive/accepted/open'), { code: 'AUDIT_BAD_TRANSITION' })
+    if (!STATUSES.includes(status)) throw Object.assign(new Error(`status 必须是 ${STATUSES.join(', ')} 之一`), { code: 'AUDIT_BAD_STATUS' })
+    if (status === 'fixed') throw Object.assign(new Error('"fixed"（已修复）由后续登记自动判定，不能手动设置；请使用 confirmed/false_positive/accepted/open'), { code: 'AUDIT_BAD_TRANSITION' })
     const note = (decision.note ?? '').trim()
-    if (status === 'false_positive' && note.length < 8) throw Object.assign(new Error('false_positive requires a note of at least 8 characters naming the mitigation'), { code: 'AUDIT_NOTE_REQUIRED' })
+    if (status === 'false_positive' && note.length < 8) throw Object.assign(new Error('标记为误报需要至少 8 个字符的说明，指出缓解措施'), { code: 'AUDIT_NOTE_REQUIRED' })
     let expiresAt
     if (status === 'accepted') {
       const t = typeof decision.expiresAt === 'number' ? decision.expiresAt : Date.parse(String(decision.expiresAt ?? ''))
-      if (!Number.isFinite(t) || t <= Date.now()) throw Object.assign(new Error('accepted requires a future expiresAt (ISO date or epoch ms)'), { code: 'AUDIT_EXPIRY_REQUIRED' })
+      if (!Number.isFinite(t) || t <= Date.now()) throw Object.assign(new Error('接受风险需要未来的 expiresAt（ISO 日期或 epoch 毫秒）'), { code: 'AUDIT_EXPIRY_REQUIRED' })
       expiresAt = t
     }
     const next = {
       ...f,
       status,
       note: note || f.note,
-      severity: decision.severity && SEV_RANK[decision.severity] ? decision.severity : f.severity,
+      severity: decision.severity && SEVERITY_RANK[decision.severity] ? decision.severity : f.severity,
       expiresAt,
       updatedAt: Date.now(),
       triageAuthor: decision.author,
     }
     await ws.store.putFinding(next)
+    // 严重度可能被复核修改，重算受影响的审计记录计数。
+    for (const audit of ws.store.audits()) {
+      if (!(next.auditIds ?? [next.auditId]).includes(audit.auditId)) continue
+      const counts = this.auditCounts(ws, audit.auditId)
+      await ws.store.putAudit({ ...audit, counts, findings: Object.values(counts).reduce((a, b) => a + b, 0), updatedAt: Date.now() })
+    }
     return { updated: next, counts: this.triageCounts(ws) }
   }
 
-  /** Exact fingerprint, or a unique prefix of at least 8 characters. */
+  /** 精确指纹，或至少 8 个字符的唯一前缀。 */
   resolveFinding(ws, fingerprint) {
     const exact = ws.store.getFinding(fingerprint)
     if (exact) return exact
     if (typeof fingerprint !== 'string' || fingerprint.length < 8) return undefined
     const matches = [...ws.store.findings()].filter(f => f.fingerprint.startsWith(fingerprint))
-    if (matches.length > 1) throw Object.assign(new Error(`fingerprint prefix "${fingerprint}" is ambiguous (${matches.length} findings)`), { code: 'AUDIT_AMBIGUOUS_FINGERPRINT' })
+    if (matches.length > 1) throw Object.assign(new Error(`指纹前缀 "${fingerprint}" 有歧义（${matches.length} 条漏洞）`), { code: 'AUDIT_AMBIGUOUS_FINGERPRINT' })
     return matches[0]
   }
 
@@ -357,67 +415,79 @@ export class AuditService {
   }
 
   /**
-   * Write a report and return its path (or the inline text when the workspace is not writable).
-   * @param {{ cwd: string, scanId?: string, format: string, outputPath?: string, includeSuppressed?: boolean }} request
+   * 写出一份中文报告，返回路径（工作区不可写时返回内联正文）。
+   * @param {{ cwd: string, auditId?: string, format: string, outputPath?: string }} request
    */
   async report(request) {
     const ws = await this.workspace(request.cwd)
     const format = request.format ?? 'markdown'
-    if (!['markdown', 'md', 'sarif', 'html'].includes(format)) throw Object.assign(new Error(`format must be markdown|sarif|html, got "${format}"`), { code: 'AUDIT_BAD_FORMAT' })
-    const scan = request.scanId ? ws.store.getScan(request.scanId) : ws.store.latestScan()
-    if (!scan) throw Object.assign(new Error('no scan to report; run audit_scan first'), { code: 'AUDIT_NO_SCAN' })
-    const { items } = await this.listFindings({ cwd: request.cwd, floor: 'info' })
-    const findings = items.filter(f => f.scanId === scan.scanId || (f.scanIds ?? []).includes(scan.scanId) || f.status === 'fixed')
-    const suppressedCount = scan.suppressed ?? 0
+    if (!REPORT_FORMATS.includes(format)) throw Object.assign(new Error(`format 必须是 markdown|sarif|html，收到 "${format}"`), { code: 'AUDIT_BAD_FORMAT' })
+    const audit = request.auditId ? ws.store.getAudit(request.auditId) : ws.store.latestAudit()
+    if (!audit) throw Object.assign(new Error('还没有审计记录；请先让智能体阅读代码并调用 audit_record 登记漏洞'), { code: 'AUDIT_NO_AUDIT' })
+    const findings = [...ws.store.findings()]
+      .filter(f => (f.auditIds ?? [f.auditId]).includes(audit.auditId) || f.status === 'fixed')
+      .sort((a, b) => rankOf(b.severity) - rankOf(a.severity) || a.file.localeCompare(b.file) || a.line - b.line)
+    const suppressedCount = audit.suppressed ?? 0
+    const counts = this.auditCounts(ws, audit.auditId)
+    const now = Date.now()
+    const completed = { ...audit, status: 'completed', endedAt: audit.endedAt ?? now, updatedAt: now, counts, findings: findings.length }
+    await ws.store.putAudit(completed)
+
     const ext = format === 'sarif' ? 'sarif' : format === 'html' ? 'html' : 'md'
     let content
     let truncated = false
-    if (format === 'sarif') { const r = renderSarif(scan, findings, this.version); content = JSON.stringify(r.json, null, 2); truncated = r.truncated }
-    else if (format === 'html') { content = renderHtml(scan, findings, suppressedCount); }
-    else { const r = renderMarkdown(scan, findings, suppressedCount); content = r.text; truncated = r.truncated }
-    if (Buffer.byteLength(content) > REPORT_MAX_BYTES) content = content.slice(0, REPORT_MAX_BYTES - 200) + '\n\n_Report truncated at 2 MiB._', truncated = true
-    const rel = request.outputPath ? normalizePath(request.outputPath) : posix.join(normalizePath(this.config.reportDir), `${scan.scanId}.${ext}`)
+    if (format === 'sarif') { const r = renderSarif(completed, findings, this.version); content = JSON.stringify(r.json, null, 2); truncated = r.truncated }
+    else if (format === 'html') { content = renderHtml(completed, findings, suppressedCount); }
+    else { const r = renderMarkdown(completed, findings, suppressedCount); content = r.text; truncated = r.truncated }
+    if (Buffer.byteLength(content) > REPORT_MAX_BYTES) content = content.slice(0, REPORT_MAX_BYTES - 200) + '\n\n_报告超过 2 MiB，已截断。_', truncated = true
+
+    const rel = request.outputPath ? normalizePath(request.outputPath) : posix.join(normalizePath(this.config.reportDir), `${audit.auditId}.${ext}`)
     const target = await this.ctx.fs.resolve(rel, { cwd: request.cwd })
     const root = await this.ctx.fs.resolve(request.cwd, {})
-    if (!this.ctx.fs.contains(root, target)) throw Object.assign(new Error(`outputPath "${rel}" is outside the workspace`), { code: 'AUDIT_BAD_PATH' })
+    if (!this.ctx.fs.contains(root, target)) throw Object.assign(new Error(`outputPath "${rel}" 在工作区之外`), { code: 'AUDIT_BAD_PATH' })
     const display = typeof target === 'string' ? target : target?.displayPath ?? rel
     try {
       await this.ctx.fs.writeText(target, content, undefined, undefined)
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
-      if (format !== 'sarif' && format !== 'html') return { path: undefined, written: false, inline: content, reason, scan, summary: reportSummary(scan, findings, truncated) }
-      throw Object.assign(new Error(`cannot write report (${reason}); the workspace is not writable`), { code: 'AUDIT_REPORT_WRITE_FAILED' })
+      if (format !== 'sarif' && format !== 'html') return { path: undefined, written: false, inline: content, reason, audit: completed, summary: reportSummary(completed, findings, truncated, counts) }
+      throw Object.assign(new Error(`无法写入报告（${reason}）；工作区不可写`), { code: 'AUDIT_REPORT_WRITE_FAILED' })
     }
-    return { path: rel, display, bytes: Buffer.byteLength(content), written: true, scan, summary: reportSummary(scan, findings, truncated) }
+    return { path: rel, display, bytes: Buffer.byteLength(content), written: true, audit: completed, summary: reportSummary(completed, findings, truncated, counts) }
   }
 
-  /** Rules listing for audit_rules. */
-  async rulesInfo(cwd) {
+  /** @param {string} sessionId @param {string} cwd */
+  async statusFor(sessionId, cwd) {
     const ws = await this.workspace(cwd)
-    const rules = ws.rules
-    const byPack = new Map()
-    for (const r of rules) {
-      const pack = r.origin?.startsWith('pack:') ? r.origin.slice(5) : r.entropy ? 'builtin' : (r.origin ?? 'custom')
-      if (!byPack.has(pack)) byPack.set(pack, { pack, count: 0, categories: new Set() })
-      const entry = byPack.get(pack)
-      entry.count += 1
-      entry.categories.add(r.category)
-    }
+    const state = this.sessionState(sessionId)
+    const latest = (state?.lastAuditId ? ws.store.getAudit(state.lastAuditId) : undefined) ?? ws.store.latestAudit()
     return {
-      rulesets: [...byPack.entries()].map(([pack, e]) => ({ name: pack, rules: e.count, categories: [...e.categories] })),
-      count: rules.length,
-      errors: ws.ruleErrors ?? [],
-      version: ws.ruleSetVersion,
-      customRulesDir: this.config.customRulesDir,
-      storage: { degraded: this.storeRoot.degraded, location: this.storeRoot.location, error: this.storeRoot.error },
+      audit: latest ? {
+        auditId: latest.auditId,
+        status: latest.status,
+        startedAt: latest.startedAt,
+        endedAt: latest.endedAt,
+        updatedAt: latest.updatedAt,
+        model: latest.model,
+        findings: latest.findings,
+        counts: latest.counts ?? emptyCounts(),
+        suppressed: latest.suppressed ?? 0,
+        suggestedSkills: latest.suggestedSkills ?? [],
+        notes: latest.notes ?? [],
+      } : undefined,
+      triage: this.triageCounts(ws),
+      strict: this.isStrict(sessionId),
+      cwd,
+      degraded: this.storeRoot.degraded,
+      lastAuditId: state?.lastAuditId,
     }
   }
 
-  /** @param {string} cwd */
+  /** @param {string} cwd @param {boolean} on */
   async trustSkills(cwd, on) {
     const editor = this.ctx.get('configEditor')
     const entry = this.ctx.fiber?.entry
-    if (!editor || !entry) throw Object.assign(new Error('configuration cannot be saved in this profile (configEditor unavailable)'), { code: 'AUDIT_CONFIG_UNAVAILABLE' })
+    if (!editor || !entry) throw Object.assign(new Error('当前 profile 无法保存配置（configEditor 不可用）'), { code: 'AUDIT_CONFIG_UNAVAILABLE' })
     const roots = [...(this.config.skills.trustedRoots ?? [])]
     const idx = roots.indexOf(cwd)
     if (on && idx === -1) roots.push(cwd)
@@ -426,52 +496,21 @@ export class AuditService {
     return roots
   }
 
-  /** @param {string} sessionId @param {string[]} files */
-  scheduleIncremental(agent, files) {
-    if (!this.config.autoScanOnEdit || !agent?.id) return
-    const key = agent.id
-    const existing = this.incremental.get(key) ?? { timer: undefined, files: new Set() }
-    for (const f of files) existing.files.add(f)
-    this.incremental.set(key, existing)
-    if (existing.timer) clearTimeout(existing.timer)
-    existing.timer = setTimeout(() => {
-      this.incremental.delete(key)
-      this.runIncremental(agent, [...existing.files]).catch(error => this.logger.warn(`[audit-lens] incremental scan failed: ${String(error)}`))
-    }, 800)
-    existing.timer.unref?.()
-  }
-
-  async runIncremental(agent, files) {
-    const cwd = agent.session?.header?.cwd ?? this.ctx.get('workingDirectory')?.get(agent.session) ?? process.cwd()
-    const before = new Map()
-    const ws = await this.workspace(cwd)
-    for (const f of ws.store.findings()) if (f.status !== 'fixed' && f.status !== 'false_positive') before.set(f.fingerprint, f)
-    const results = []
-    for (const file of files.slice(0, 50)) {
-      try {
-        const r = await this.run({ agent, cwd, scope: 'file', path: file, signal: new AbortController().signal, trigger: 'incremental' })
-        results.push(r)
-      } catch { /* file may have been deleted */ }
+  /** 按漏洞类别与文件语言推荐已安装技能。 */
+  async suggestFor(ws, { cwd, agent, finding }) {
+    try {
+      const skills = this.ctx.get('skills')
+      if (!skills) return []
+      return await suggestSkills({
+        skills, cwd, agent,
+        languages: [languageOf(finding.file)],
+        frameworks: [],
+        categories: [finding.category],
+        config: this.config,
+      }) ?? []
+    } catch {
+      return []
     }
-    const after = new Map()
-    for (const r of results) for (const f of r.findings) after.set(f.fingerprint, f)
-    const added = [...after.values()].filter(f => !before.has(f.fingerprint) && (f.severity === 'critical' || f.severity === 'high'))
-    const fixed = [...before.values()].filter(f => f.status === 'confirmed' && files.includes(f.file) && !after.has(f.fingerprint))
-    if (added.length === 0 && fixed.length === 0) return undefined
-    const lines = []
-    if (added.length) lines.push(`AuditLens: ${added.length} new high-severity finding(s) in ${[...new Set(added.map(f => f.file))].join(', ')}: ${added.slice(0, 3).map(f => `${f.ruleId} ${f.file}:${f.line}`).join('; ')}`)
-    if (fixed.length) lines.push(`AuditLens: ${fixed.length} confirmed finding(s) are no longer present: ${fixed.slice(0, 3).map(f => `${f.ruleId} ${f.file}:${f.line}`).join('; ')}`)
-    const outcome = { text: lines.join('\n').slice(0, 300), added, fixed }
-    await this.onIncremental?.(agent, outcome)
-    return outcome
-  }
-
-  /** @param {string} sessionId */
-  statusFor(sessionId) {
-    const active = this.bus.activeFor(sessionId)
-    const state = this.sessionState(sessionId)
-    const last = this.bus.lastFor(sessionId)
-    return { active: active ? this.bus.snapshotOf(active) : undefined, last: last ? { ...last, findings: { ...last.findings } } : undefined, strict: this.isStrict(sessionId), lastScanId: state?.lastScanId }
   }
 }
 
@@ -483,15 +522,16 @@ function paginate(items, cursor, limit) {
   return { items: page, total: items.length, nextCursor: from + size < items.length ? String(from + size) : undefined }
 }
 
-function reportSummary(scan, findings, truncated) {
-  return { scanId: scan.scanId, status: scan.status, files: scan.files, counts: scan.counts, findings: findings.length, elapsedMs: scan.timings?.total ?? 0, truncated, duration: formatMs(scan.timings?.total ?? 0) }
+function reportSummary(audit, findings, truncated, counts) {
+  return {
+    auditId: audit.auditId,
+    status: audit.status,
+    findings: findings.length,
+    counts,
+    elapsedMs: (audit.endedAt ?? Date.now()) - audit.startedAt,
+    truncated,
+    duration: formatMs((audit.endedAt ?? Date.now()) - audit.startedAt),
+  }
 }
 
-/** Keep rules whose pack, category or id is selected; an empty selection keeps everything. */
-function selectRules(rules, selection) {
-  if (!Array.isArray(selection) || selection.length === 0) return rules
-  const wanted = new Set(selection.map(String))
-  return rules.filter(r => wanted.has(r.id) || wanted.has(r.category) || (r.origin?.startsWith('pack:') && wanted.has(r.origin.slice(5))) || (r.entropy && wanted.has('secrets')))
-}
-
-export { TOP_DEFAULT, TOP_MAX, PAGE_DEFAULT, PAGE_MAX, rankOf, matchAny }
+export { PAGE_DEFAULT, PAGE_MAX, rankOf }

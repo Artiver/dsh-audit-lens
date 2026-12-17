@@ -2,11 +2,8 @@
     - id: dsh-audit-lens
       name: 'dsh-audit-lens'
       config:
-        rulesets: [secrets, injection, deserialization, web, crypto, path, config]
         severityFloor: low
-        autoScanOnEdit: false
-        external:
-          backend: none
+        reportDir: .audit-lens/reports
         skills:
           suggest: true
           allowProjectSkills: false

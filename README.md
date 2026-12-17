@@ -1,49 +1,65 @@
-# AuditLens (审计透镜) — `dsh-audit-lens`
+# AuditLens（审计透镜）— `dsh-audit-lens`
 
-Static code audit for DeepSeek Harness `0.3.0-rc.1`: a rule engine that scans the workspace (or a file, a directory, this session's changes, or the lines a git diff adds), live progress with cancel, triage that survives restarts, audit skill suggestions and Markdown / SARIF 2.1.0 / HTML reports — all in a dedicated **AuditLens** tab, outside the conversation.
+面向 DeepSeek Harness `0.3.0-rc.1` 的 LLM 驱动代码审计：**没有本地静态规则引擎，也没有外部扫描器**。由智能体（LLM）阅读代码完成分析，用 `audit_record` 登记每个漏洞的**漏洞片段代码、代码位置、漏洞原理、调用链**；插件负责持久化、复核状态与**全中文报告**（Markdown / SARIF 2.1.0 / 自包含 HTML），全部在独立的 **审计透镜** 页签里完成，不占用会话区域。
 
-**Scanner for breadth, model for depth, plugin for orchestration.**
+**LLM 负责分析，插件负责记录、复核与报告。**
 
-## Install
+## 安装
 
 ```
 Plugins → Add plugin → /mnt/c/Users/Admin/Documents/Github/dsh-audit-lens
 ```
 
-or ask the agent to run `plugin_manager` `install_bundle` with that directory.
+或让智能体执行 `plugin_manager` 的 `install_bundle`，目标为该目录。
 
-## Use
+## 使用
 
-| Entry point | What it does |
+| 入口 | 作用 |
 |---|---|
-| "审计一下这个仓库" | The model loads the `audit-lens-playbook` skill, runs `audit_scan`, reads the evidence and records `audit_triage` decisions |
-| `/audit [path\|--changed\|--diff base]` | Scan and echo a summary |
-| `/audit-changed`, `/audit-report [md\|sarif\|html]`, `/audit-status` | Session changes, export, progress |
-| `/audit-mode readonly` / `off` | Block write/edit/apply_patch/shell tools for this session |
-| `/audit-trust-skills on\|off` | Trust (or stop trusting) `.audit-lens/skills` in this repository |
-| AuditLens tab (sidebar row · session-header shield) | Run the audit by scope, live progress with cancel, findings filtered by severity and status, triage, report export |
-| Settings → AuditLens | Rule packs, thresholds, concurrency, external scanner, audit skills |
+| “审计一下这个仓库” | 模型加载 `audit-lens-playbook` 技能，阅读代码后用 `audit_record` 逐条登记漏洞 |
+| `audit_record` | 登记一条漏洞：片段代码、代码位置、漏洞原理、调用链（必填） |
+| `audit_findings` | 分页查看已登记漏洞，含片段、原理、调用链与复核状态 |
+| `audit_triage` | 记录复核决定：确认 / 误报 / 接受风险 / 重新打开 |
+| `audit_report` | 导出中文报告（Markdown、SARIF 2.1.0、自包含 HTML） |
+| `/audit-report [md\|sarif\|html]` | 导出最近一次审计的报告 |
+| `/audit-status` | 查看漏洞计数与复核进度 |
+| `/audit-mode readonly` / `off` | 本会话阻断 write/edit/apply_patch/shell 工具 |
+| `/audit-trust-skills on\|off` | 信任（或取消信任）仓库内的 `.audit-lens/skills` |
+| 审计透镜页签（侧边栏行 · 会话头部盾牌） | 按严重度与状态筛选、展开查看四段证据、复核、导出报告 |
+| 设置 → 审计透镜 | 严重度阈值、报告目录、审计技能 |
 
-Tools: `audit_scan`, `audit_findings`, `audit_triage`, `audit_report`, `audit_rules`.
+工具：`audit_record`、`audit_findings`、`audit_triage`、`audit_report`。
 
-The tab is the whole workbench. A scan started from it posts to `/audit-lens/api/run`
-and never appends a command or tool row to the conversation; Tool calls made by
-the model stay a one-glance summary card that links into the tab.
+## 报告固定内容
 
-## Layout
+每一条漏洞在报告中都按同一顺序呈现，全程中文：
+
+1. **漏洞片段代码** —— 带行号的代码围栏，凭据自动遮蔽；
+2. **代码位置** —— `文件:行`（可含结束行、列号）；
+3. **漏洞原理** —— 数据来源、缺失的校验、攻击者收益与后果；
+4. **调用链** —— 从入口到危险点的有序步骤，每步带 `file:line`、符号与必要代码摘录。
+
+另有修复建议、复核备注与 CWE 等辅助信息；`fixed` 由后续审计自动判定，不能手动设置。
+
+## 目录结构
 
 ```
-index.js, client.js      Host and Client halves (client: the AuditLens tab, tool cards, header action, settings)
-src/rules/*.js           Rule packs: secrets, injection, deserialization, web, crypto, path, config (+ optional supply-chain)
-src/scan.js              Enumerate → read → match → fingerprint → dedupe → suppress
-src/service.js           The single implementation behind tools, commands and HTTP routes
-src/http.js              /audit-lens/api/* + SSE (owner-only)
-src/progress.js          Throttled progress bus with monotonic seq and Last-Event-ID replay
-src/store.js             storage domain `audit_lens` with a JSON fallback under .audit-lens/db
-skills/playbook.md       The audit methodology (registered as a skill)
-test/                    node:test suites: rules, units, end-to-end service
+index.js, client.js     宿主与客户端（页签、工具卡片、头部入口、设置页）
+src/findings.js         漏洞模型：严重度、置信度、类别、调用链归一化
+src/service.js          工具、命令与 HTTP 路由共用的唯一实现
+src/tools.js            audit_record / audit_findings / audit_triage / audit_report
+src/commands.js         斜杠命令入口
+src/report.js           全中文 Markdown / SARIF 2.1.0 / 自包含 HTML
+src/store.js            storage domain `audit_lens`，不可用时退回 .audit-lens/db
+src/http.js             /audit-lens/api/*（仅所有者）
+src/redact.js           片段代码与凭据遮蔽
+src/fingerprint.js      指纹与去重
+src/ignore.js           内联指令与 .audit-lens/ignore.yml
+src/skills.js           内置方法技能与项目技能
+skills/playbook.md      审计方法论（注册为技能）
+test/                   node:test：单元、服务、HTTP
 ```
 
-Custom rules: `.audit-lens/rules/*.yml` (`id`, `severity`, `confidence`, `category`, `languages`, `pattern`, `context`/`notContext`, `also`/`notAlso`, `message`, `remediation`). Suppression: `.audit-lens/ignore.yml` and `// audit-lens-disable-next-line <rule>` comments.
+抑制方式：`.audit-lens/ignore.yml` 与 `// audit-lens-disable-next-line <rule>` 注释（规则 ID 形如 `llm-injection`）。
 
-Run the tests with `node --test test/`.
+运行测试：`node --test test/`。

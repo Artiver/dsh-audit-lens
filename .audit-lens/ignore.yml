@@ -1,4 +1,4 @@
-# Rule fixtures deliberately contain vulnerable samples and fake credentials.
+# 测试夹具包含故意植入的漏洞与假凭据，忽略整个测试目录。
 ignore:
   - path: 'test/**'
-    reason: 'rule fixtures: deliberately vulnerable samples and fake credentials'
+    reason: '测试夹具：故意植入的漏洞与假凭据'

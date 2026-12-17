@@ -1,7 +1,6 @@
-// Snippet building and secret masking. Findings never store a raw credential:
-// the matched secret is reduced to a short prefix and suffix, and other
-// token-like literals on the same line are masked as well.
-import { truncate } from './util.js'
+// 片段与文本遮蔽：漏洞记录里可能引用到凭据，写入存储与报告前统一遮蔽。
+// 只保留可识别的前后缀，避免把完整密钥带进会话、存储或报告。
+import { cleanText } from './findings.js'
 
 const TOKEN_RE = /\b[A-Za-z0-9+_=\-]{16,}\b/g
 const KEYWORDS = new Set(['internationalization', 'configuration', 'authorization', 'authentication', 'implementation', 'documentation', 'compatibility', 'addEventListener', 'removeEventListener', 'encodeURIComponent', 'decodeURIComponent', 'getElementById', 'getElementsByClassName', 'prototype', 'constructor', 'toString', 'toLowerCase', 'toUpperCase', 'charCodeAt', 'substring', 'javascript', 'typescript', 'description', 'application', 'notification', 'organisation', 'organization', 'representation', 'transformations', 'subscriptions', 'instructions', 'deprecated'])
@@ -20,7 +19,7 @@ export function maskSecret(value) {
  * @param {string} line
  */
 export function maskTokens(line) {
-  return line.replace(TOKEN_RE, (tok) => {
+  return String(line ?? '').replace(TOKEN_RE, (tok) => {
     if (KEYWORDS.has(tok)) return tok
     if (/^[a-z]+$/.test(tok)) return tok
     if (/^[a-z]+[A-Z][a-zA-Z]*$/.test(tok) && !/\d/.test(tok)) return tok
@@ -31,25 +30,9 @@ export function maskTokens(line) {
 }
 
 /**
- * Build the snippet for a finding.
- * @param {string[]} lines file lines
- * @param {number} line 1-based
- * @param {string} match the matched text
- * @param {string} category rule category
+ * 清理并遮蔽一段代码：去掉控制字符，再遮蔽疑似凭据。
+ * @param {string} text
  */
-export function buildSnippet(lines, line, match, category) {
-  const text = lines[line - 1] ?? ''
-  const clean = (/** @type {string} */ s) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-  if (category === 'secrets') {
-    let masked = match && match.length > 0 ? text.replace(match, maskSecret(match)) : text
-    masked = maskTokens(masked)
-    return '> ' + truncate(clean(masked).trim(), 200)
-  }
-  // Three-line window with the matching line marked, so readers (and the
-  // compact tool text) can tell the evidence line from its neighbours.
-  const parts = []
-  if (lines[line - 2] !== undefined) parts.push(truncate(clean(lines[line - 2]).trim(), 200))
-  parts.push('> ' + truncate(clean(text).trim(), 200))
-  if (lines[line] !== undefined) parts.push(truncate(clean(lines[line]).trim(), 200))
-  return parts.join('\n')
+export function sanitizeCode(text) {
+  return maskTokens(cleanText(text))
 }

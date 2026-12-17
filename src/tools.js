@@ -1,13 +1,15 @@
-// The five audit tools. Parameters carry their own rules; descriptions state
-// behaviour and return values; results are bounded so one call never floods
-// the context (top findings only, details through audit_findings).
+// 审计工具：分析由 LLM（智能体）完成，插件只负责把结论登记为可复核、
+// 可导出的漏洞记录。工具结果有界，详情通过 audit_findings 分页读取。
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import { truncate } from './util.js'
+import { SEV_LABEL } from './findings.js'
 
 const SEVERITY = ['critical', 'high', 'medium', 'low', 'info']
+const CONFIDENCE = ['high', 'medium', 'low']
 const STATUS = ['open', 'confirmed', 'false_positive', 'accepted']
 const FORMATS = ['markdown', 'sarif', 'html']
 const OUTPUT_BUDGET = 8000
+const STATUS_LABEL = { open: '待处理', confirmed: '已确认', false_positive: '误报', fixed: '已修复', accepted: '接受风险' }
 
 export const GUIDANCE = {
   section: 'tool:audit-lens',
@@ -16,28 +18,28 @@ export const GUIDANCE = {
     const names = typeof available === 'function' ? [] : (available ?? [])
     const has = (n) => names.includes(n)
     return [
-      'AuditLens tools scan source code statically (nothing from the repository is executed) and keep findings, triage decisions and reports in a workspace store.',
-      has('audit_scan') ? 'Use audit_scan when the user asks to audit, review or secure code, or to check what a change introduced (scope "changed" or "git-diff"). It returns the top findings only; page through audit_findings instead of rescanning.' : '',
-      has('audit_triage') ? 'Read the file around a finding before you call audit_triage; a false_positive needs a note naming the mitigation and accepted risk needs an expiry.' : '',
-      has('audit_report') ? 'Use audit_report when the user wants a file (Markdown, SARIF 2.1.0 or HTML) for a pull request, CI or archive.' : '',
-      has('audit_rules') ? 'audit_rules lists the loaded packs and any custom-rule errors; do not use it to discover findings.' : '',
-      'Do not paste raw secrets into the conversation: the tools already mask them.',
+      'AuditLens（审计透镜）不包含本地静态扫描器：漏洞分析由你（LLM）阅读代码完成。',
+      has('audit_record') ? '确认一个漏洞后，用 audit_record 登记：必须给出漏洞片段代码、代码位置、漏洞原理和调用链；重复登记同一片段会合并并保留复核状态。' : '',
+      has('audit_findings') ? '用 audit_findings 分页查看已登记漏洞；需要重新阅读代码上下文再判断。' : '',
+      has('audit_triage') ? '复核前先读文件：误报需要写明缓解措施，接受风险需要到期时间。' : '',
+      has('audit_report') ? '用 audit_report 导出中文报告（Markdown、SARIF 2.1.0 或自包含 HTML）。' : '',
+      '不要把原始密钥粘进对话：登记时插件会自动遮蔽凭据。',
     ].filter(Boolean).join('\n')
   },
-  retirement: 'The AuditLens tools are no longer available. Findings and reports already written stay in .audit-lens/.',
+  retirement: 'AuditLens 工具已不可用；已登记的漏洞与报告仍保留在 .audit-lens/ 中。',
 }
 
-/** Compact one-line-per-finding text that fits the output budget. */
+/** 一行一条漏洞的紧凑文本，控制在输出预算内。 */
 function compactFindings(items, { withSnippet = false } = {}) {
   const lines = []
   let used = 0
   for (const f of items) {
     const cwe = f.cwe?.length ? ` ${f.cwe[0]}` : ''
-    const line = `${f.severity.toUpperCase().padEnd(8)} ${f.ruleId}${cwe} ${f.file}:${f.line}${f.status && f.status !== 'open' ? ` [${f.status}]` : ''} #${String(f.fingerprint).slice(0, 12)}\n         ${truncate(f.message, 160)}`
-    const marked = withSnippet && f.snippet ? String(f.snippet).split('\n').find(l => l.startsWith('> ')) : undefined
-    const extra = marked ? `\n         ${truncate(marked.slice(2), 140)}` : ''
+    const label = SEV_LABEL[f.severity] ?? f.severity
+    const line = `${label.padEnd(2, '　')} ${f.ruleId}${cwe} ${f.file}:${f.line}${f.status && f.status !== 'open' ? ` [${STATUS_LABEL[f.status] ?? f.status}]` : ''} #${String(f.fingerprint).slice(0, 12)}\n         ${truncate(f.message, 160)}`
+    const extra = withSnippet && f.snippet ? `\n         ${truncate(String(f.snippet).split('\n')[0], 140)}` : ''
     const block = line + extra
-    if (used + block.length > OUTPUT_BUDGET - 600 && lines.length > 0) { lines.push(`… ${items.length - lines.length} more`); break }
+    if (used + block.length > OUTPUT_BUDGET - 600 && lines.length > 0) { lines.push(`… 其余 ${items.length - lines.length} 条`); break }
     lines.push(block)
     used += block.length
   }
@@ -47,19 +49,28 @@ function compactFindings(items, { withSnippet = false } = {}) {
 function cardMeta(value) {
   const v = /** @type {any} */ (value)
   return lossless({
-    scanId: v.scanId,
-    status: v.status,
-    counts: v.summary?.counts,
+    auditId: v.auditId,
+    counts: v.counts,
     total: v.total,
-    files: v.summary?.files,
-    elapsedMs: v.summary?.elapsedMs,
-    suppressed: v.summary?.suppressed,
+    findings: v.findings,
+    suppressed: v.suppressed,
+    finding: v.finding,
     top: (v.top ?? []).slice(0, 5).map(f => ({ fingerprint: f.fingerprint, severity: f.severity, ruleId: f.ruleId, file: f.file, line: f.line, message: f.message, cwe: f.cwe?.[0], status: f.status })),
     suggestedSkills: v.suggestedSkills ?? [],
   })
 }
 
 const findingItem = { type: 'json' }
+const callChainItem = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    file: { type: 'string', description: '该步骤所在文件（工作区相对路径）' },
+    line: { type: 'integer', description: '该步骤行号' },
+    symbol: { type: 'string', description: '函数、方法或变量名' },
+    code: { type: 'string', description: '该步骤的代码摘录（可选）' },
+  },
+}
 
 /**
  * @param {import('./service.js').AuditService} service
@@ -67,77 +78,67 @@ const findingItem = { type: 'json' }
  */
 export function defineAuditTools(service, { cwdOf, authorOf }) {
   const cwdFor = async (exec) => {
-    if (exec.agent === undefined) throw new ToolContextUnavailableError('this audit tool needs an agent session (working directory)')
+    if (exec.agent === undefined) throw new ToolContextUnavailableError('该审计工具需要智能体会话（工作目录）')
     const cwd = await cwdOf(exec.agent)
-    if (!cwd) throw new ToolContextUnavailableError('the session has no working directory to scan')
+    if (!cwd) throw new ToolContextUnavailableError('当前会话没有可审计的工作目录')
     return cwd
   }
 
-  const scan = defineTool({
-    name: 'audit_scan',
+  const record = defineTool({
+    name: 'audit_record',
     host: 'independent',
     guidance: GUIDANCE,
-    description: 'Statically scan the workspace, one file or directory, the files changed in this session, or the lines a git diff adds, and return the highest-severity findings with file:line evidence plus a scanId for audit_findings and audit_report. Nothing in the repository is executed.',
+    description: '登记一个经你阅读代码确认的漏洞。必须提供漏洞片段代码（snippet）、代码位置（file/line）、漏洞原理（principle）和调用链（callChain）；分析由你完成，插件负责持久化、复核与中文报告。重复登记同一片段会更新已有记录并保留复核状态。',
     parameters: {
-      scope: { type: 'string', required: true, enum: ['workspace', 'file', 'dir', 'changed', 'git-diff'], description: 'workspace: everything under the session directory; file or dir: the path parameter; changed: files edited in this session; git-diff: lines the diff against base adds.' },
-      path: { type: 'string', description: 'Workspace-relative file (scope=file) or directory (scope=dir). Required for those scopes.' },
-      base: { type: 'string', description: 'Git ref to diff against for scope=git-diff, for example origin/main. Defaults to the working tree versus HEAD when omitted.' },
-      rules: { type: 'array', items: { type: 'string' }, description: 'Only run these rule packs or rule ids (secrets, injection, deserialization, web, crypto, path, config, supply-chain). Omit for the configured packs.' },
-      severity: { type: 'string', enum: SEVERITY, description: 'Minimum severity to return; defaults to the configured floor.' },
-      limit: { type: 'integer', description: 'Maximum findings in the result, 1–50 (default 20). Use audit_findings for the rest.' },
-      external: { type: 'boolean', description: 'Also run the configured external scanner (Semgrep) when one is set up. Off by default.' },
+      file: { type: 'string', required: true, description: '工作区相对路径，例如 src/auth.js' },
+      line: { type: 'integer', required: true, description: '漏洞片段起始行（1 起）' },
+      endLine: { type: 'integer', description: '漏洞片段结束行；省略表示单行' },
+      column: { type: 'integer', description: '列号（1 起），可选' },
+      title: { type: 'string', required: true, description: '一句话漏洞标题（中文）' },
+      severity: { type: 'string', required: true, enum: SEVERITY, description: '严重度' },
+      confidence: { type: 'string', enum: CONFIDENCE, description: '置信度，默认 medium' },
+      category: { type: 'string', description: '漏洞类别，例如 injection/xss/ssrf/auth/access-control/secrets/crypto/deserialization/path/config' },
+      snippet: { type: 'string', required: true, description: '漏洞片段代码（原样引用；凭据会被自动遮蔽）' },
+      principle: { type: 'string', required: true, description: '漏洞原理：数据从哪里来、缺少什么校验、攻击者能得到什么（中文）' },
+      callChain: {
+        type: 'array',
+        required: true,
+        items: callChainItem,
+        description: '调用链：从入口到危险点的有序步骤，每步给出 file/line/symbol 或 code',
+      },
+      remediation: { type: 'string', description: '修复建议' },
+      cwe: { type: 'array', items: { type: 'string' }, description: 'CWE 编号，例如 CWE-89' },
+      tags: { type: 'array', items: { type: 'string' }, description: '标签，例如 owasp-a03' },
     },
     output: {
       schema: {
         type: 'object', additionalProperties: false,
         properties: {
-          scanId: { type: 'string', required: true },
-          status: { type: 'string', required: true, description: 'completed, partial (some files skipped), cancelled or failed' },
-          summary: { type: 'object', required: true, additionalProperties: true, description: 'files, elapsedMs, counts by severity, suppressed, skipped and notes' },
-          top: { type: 'array', required: true, items: findingItem, description: 'Findings sorted by severity; each has fingerprint, ruleId, severity, confidence, file, line, snippet (secrets masked), message, remediation, cwe' },
-          total: { type: 'integer', required: true, description: 'Findings at or above the severity floor' },
-          suggestedSkills: { type: 'array', items: { type: 'json' }, description: 'Skills whose description matches the languages, frameworks or finding categories; load with the skill tool when useful' },
+          auditId: { type: 'string', required: true, description: '本次审计记录 ID' },
+          finding: { type: 'json', description: '已登记的漏洞记录；被抑制时省略' },
+          suppressed: { type: 'json', description: '抑制信息：{ kind, reason }' },
+          counts: { type: 'object', required: true, additionalProperties: true, description: '本次审计记录按严重度的计数' },
         },
       },
       render: (_args, value) => {
         const v = /** @type {any} */ (value)
-        const c = v.summary?.counts ?? {}
-        const notes = (v.summary?.notes ?? []).map(n => `note: ${n.code}${n.file ? ` (${n.file})` : ''}${n.message ? `: ${n.message}` : ''}`)
-        const skills = (v.suggestedSkills ?? []).map(s => `${s.name} — ${s.reason}`)
-        const text = [
-          `Audit scan ${v.status}: ${v.total} finding(s) · critical ${c.critical ?? 0} · high ${c.high ?? 0} · medium ${c.medium ?? 0} · low ${c.low ?? 0} · info ${c.info ?? 0} (fingerprint prefix after #)`,
-          `${v.summary?.files ?? 0} files in ${((v.summary?.elapsedMs ?? 0) / 1000).toFixed(1)}s${v.summary?.suppressed ? ` · ${v.summary.suppressed} suppressed` : ''} · scanId ${v.scanId}`,
-          v.summary?.cwd ? `workspace ${v.summary.cwd}` : '',
-          ...notes,
-          '',
-          compactFindings(v.top ?? [], { withSnippet: true }),
-          v.total > (v.top ?? []).length ? `\n… ${v.total - v.top.length} more: call audit_findings(scanId="${v.scanId}") to page through` : '',
-          skills.length ? `\nSuggested skills: ${skills.join('; ')}` : '',
-        ].filter(x => x !== '').join('\n')
-        return [{ type: 'text', text: truncate(text, OUTPUT_BUDGET) }]
+        const c = v.counts ?? {}
+        const summary = `严重 ${c.critical ?? 0} · 高危 ${c.high ?? 0} · 中危 ${c.medium ?? 0} · 低危 ${c.low ?? 0} · 提示 ${c.info ?? 0}`
+        if (v.suppressed) return [{ type: 'text', text: `已抑制（${v.suppressed.reason}），未写入审计记录。${summary}` }]
+        const f = v.finding ?? {}
+        return [{ type: 'text', text: `已登记${SEV_LABEL[f.severity] ?? f.severity}漏洞 ${f.file}:${f.line} — ${truncate(f.message ?? '', 120)} #${String(f.fingerprint ?? '').slice(0, 12)}\n审计记录 ${v.auditId}：${summary}` }]
       },
       presentationMeta: (_args, value) => cardMeta(value),
     },
     async execute(args, exec) {
       const cwd = await cwdFor(exec)
-      if ((args.scope === 'file' || args.scope === 'dir') && (!args.path || args.path.trim() === '')) throw new ToolArgsError([`scope "${args.scope}" requires path`])
-      if (args.limit !== undefined && (args.limit < 1 || args.limit > 50)) throw new ToolArgsError(['limit must be between 1 and 50'])
-      const result = await service.run({ agent: exec.agent, cwd, scope: args.scope, path: args.path, base: args.base, rules: args.rules, external: args.external, signal: exec.signal })
-      const scan = result.scan
-      if (scan.status === 'failed') return lossless({ scanId: scan.scanId, status: 'failed', summary: { error: scan.error, files: scan.files, elapsedMs: scan.timings?.total ?? 0, counts: scan.counts }, top: [], total: 0, suggestedSkills: [] })
-      const floor = args.severity ?? service.config.severityFloor
-      const rank = { critical: 5, high: 4, medium: 3, low: 2, info: 1 }
-      const ranked = result.findings.filter(f => rank[f.severity] >= rank[floor]).sort((a, b) => rank[b.severity] - rank[a.severity] || a.file.localeCompare(b.file) || a.line - b.line)
-      const limit = args.limit ?? 20
-      const top = ranked.slice(0, limit).map(publicFinding)
-      return lossless({
-        scanId: scan.scanId,
-        status: scan.status,
-        summary: { files: scan.files, elapsedMs: scan.timings?.total ?? 0, counts: scan.counts, suppressed: result.suppressed.length, skipped: scan.skipped, notes: scan.notes, cwd },
-        top,
-        total: ranked.length,
-        suggestedSkills: scan.suggestedSkills ?? [],
-      })
+      try {
+        const r = await service.record({ agent: exec.agent, cwd, input: args })
+        return lossless({ auditId: r.auditId, finding: r.finding ? publicFinding(r.finding) : undefined, suppressed: r.suppressed, counts: r.counts })
+      } catch (error) {
+        if (error?.code === 'AUDIT_BAD_ARGUMENT') throw new ToolArgsError([error.message])
+        throw error
+      }
     },
   })
 
@@ -145,35 +146,35 @@ export function defineAuditTools(service, { cwdOf, authorOf }) {
     name: 'audit_findings',
     host: 'independent',
     guidance: GUIDANCE,
-    description: 'Page through stored findings of the latest or a given scan with filters, 50 per page by default. Each item carries fingerprint, location, masked snippet, remediation and triage status.',
+    description: '分页查看已登记的漏洞（默认每页 50 条）。每条包含指纹、位置、片段代码、漏洞原理、调用链、修复建议与复核状态。',
     parameters: {
-      scanId: { type: 'string', description: 'Scan to list; defaults to the most recent scan in this workspace.' },
-      severity: { type: 'string', enum: SEVERITY, description: 'Only this severity.' },
-      status: { type: 'string', enum: [...STATUS, 'fixed'], description: 'Only findings in this triage status.' },
-      category: { type: 'string', description: 'Only this rule category, for example injection or secrets.' },
-      path: { type: 'string', description: 'Only findings whose file path starts with this prefix.' },
-      cursor: { type: 'string', description: 'nextCursor from the previous page.' },
-      limit: { type: 'integer', description: 'Items per page, 1–200 (default 50).' },
+      auditId: { type: 'string', description: '只看某次审计记录；省略则列出工作区全部已登记漏洞' },
+      severity: { type: 'string', enum: SEVERITY, description: '只看该严重度' },
+      status: { type: 'string', enum: [...STATUS, 'fixed'], description: '只看该复核状态' },
+      category: { type: 'string', description: '只看该漏洞类别' },
+      path: { type: 'string', description: '只看路径前缀匹配的漏洞' },
+      cursor: { type: 'string', description: '上一页返回的 nextCursor' },
+      limit: { type: 'integer', description: '每页条数，1–200（默认 50）' },
     },
     output: {
       schema: {
         type: 'object', additionalProperties: false,
         properties: {
           items: { type: 'array', required: true, items: findingItem },
-          nextCursor: { type: 'string', description: 'Pass as cursor for the next page; absent on the last page' },
+          nextCursor: { type: 'string', description: '下一页游标；最后一页省略' },
           total: { type: 'integer', required: true },
         },
       },
       render: (_args, value) => {
         const v = /** @type {any} */ (value)
-        return [{ type: 'text', text: truncate(`${v.total} finding(s)${v.nextCursor ? ` · page continues with cursor ${v.nextCursor}` : ''}\n${compactFindings(v.items ?? [])}`, OUTPUT_BUDGET) }]
+        return [{ type: 'text', text: truncate(`${v.total} 条漏洞${v.nextCursor ? ` · 下一页游标 ${v.nextCursor}` : ''}\n${compactFindings(v.items ?? [])}`, OUTPUT_BUDGET) }]
       },
-      presentationMeta: (_args, value) => cardMeta({ scanId: undefined, status: 'completed', summary: {}, total: value.total, top: value.items, suggestedSkills: [] }),
+      presentationMeta: (_args, value) => cardMeta({ counts: undefined, total: value.total, top: value.items, suggestedSkills: [] }),
     },
     async execute(args, exec) {
       const cwd = await cwdFor(exec)
-      if (args.limit !== undefined && (args.limit < 1 || args.limit > 200)) throw new ToolArgsError(['limit must be between 1 and 200'])
-      const page = await service.listFindings({ cwd, scanId: args.scanId, severity: args.severity, status: args.status, category: args.category, path: args.path, cursor: args.cursor, limit: args.limit, floor: 'info' })
+      if (args.limit !== undefined && (args.limit < 1 || args.limit > 200)) throw new ToolArgsError(['limit 必须在 1–200 之间'])
+      const page = await service.listFindings({ cwd, auditId: args.auditId, severity: args.severity, status: args.status, category: args.category, path: args.path, cursor: args.cursor, limit: args.limit, floor: 'info' })
       return lossless({ items: page.items.map(publicFinding), nextCursor: page.nextCursor, total: page.total })
     },
   })
@@ -182,13 +183,13 @@ export function defineAuditTools(service, { cwdOf, authorOf }) {
     name: 'audit_triage',
     host: 'independent',
     guidance: GUIDANCE,
-    description: 'Record a review decision for one finding by fingerprint: confirmed, false_positive (needs a note naming the mitigation) or accepted risk (needs expiresAt). Decisions persist across scans and appear in reports.',
+    description: '按指纹记录一条漏洞的复核决定：confirmed（确认）、false_positive（误报，需要写明缓解措施）、accepted（接受风险，需要到期时间）或 open（重新打开）。决定会跨审计保留并出现在报告中。',
     parameters: {
-      fingerprint: { type: 'string', required: true, description: 'The finding fingerprint shown after # in audit_scan/audit_findings results (a unique prefix of at least 8 characters is enough).' },
-      status: { type: 'string', required: true, enum: STATUS, description: 'open reopens a finding; fixed is assigned automatically by a rescan.' },
-      note: { type: 'string', description: 'Why: the mitigation for false_positive, the exploit for confirmed, the agreement for accepted. At least 8 characters for false_positive.' },
-      severity: { type: 'string', enum: SEVERITY, description: 'Override the scanner severity when the context warrants it; explain in note.' },
-      expiresAt: { type: 'string', description: 'ISO date when an accepted risk should be raised again; required for accepted.' },
+      fingerprint: { type: 'string', required: true, description: 'audit_record / audit_findings 结果中的指纹（至少 8 个字符的唯一前缀即可）' },
+      status: { type: 'string', required: true, enum: STATUS, description: 'open 重新打开；fixed 由后续登记自动判定' },
+      note: { type: 'string', description: '理由：误报写缓解措施，确认写利用方式，接受风险写约定' },
+      severity: { type: 'string', enum: SEVERITY, description: '需要时覆盖严重度，并在 note 说明' },
+      expiresAt: { type: 'string', description: '接受风险的到期时间（ISO 日期）' },
     },
     output: {
       schema: {
@@ -198,7 +199,7 @@ export function defineAuditTools(service, { cwdOf, authorOf }) {
       render: (_args, value) => {
         const v = /** @type {any} */ (value)
         const c = v.counts ?? {}
-        return [{ type: 'text', text: `Updated ${v.updated.ruleId} ${v.updated.file}:${v.updated.line} → ${v.updated.status}${v.updated.severity ? ` (${v.updated.severity})` : ''}. Workspace: ${c.open ?? 0} open · ${c.confirmed ?? 0} confirmed · ${c.false_positive ?? 0} false positive · ${c.accepted ?? 0} accepted · ${c.fixed ?? 0} fixed.` }]
+        return [{ type: 'text', text: `已更新 ${v.updated.ruleId} ${v.updated.file}:${v.updated.line} → ${STATUS_LABEL[v.updated.status] ?? v.updated.status}${v.updated.severity ? `（${SEV_LABEL[v.updated.severity] ?? v.updated.severity}）` : ''}。工作区：待处理 ${c.open ?? 0} · 已确认 ${c.confirmed ?? 0} · 误报 ${c.false_positive ?? 0} · 接受风险 ${c.accepted ?? 0} · 已修复 ${c.fixed ?? 0}。` }]
       },
     },
     async execute(args, exec) {
@@ -212,84 +213,51 @@ export function defineAuditTools(service, { cwdOf, authorOf }) {
     name: 'audit_report',
     host: 'independent',
     guidance: GUIDANCE,
-    description: 'Write a report for the latest or a given scan into the workspace (.audit-lens/reports by default) as Markdown, SARIF 2.1.0 or self-contained HTML, and return its path and summary. When the workspace is read-only the Markdown body is returned inline instead.',
+    description: '把最新（或指定）审计记录导出为中文报告，写入工作区（默认 .audit-lens/reports）并返回路径；支持 Markdown、SARIF 2.1.0 与自包含 HTML。工作区不可写时内联返回 Markdown 正文。',
     parameters: {
-      scanId: { type: 'string', description: 'Scan to report; defaults to the most recent scan.' },
-      format: { type: 'string', enum: FORMATS, description: 'Report format (default markdown). SARIF for CI, HTML for archives.' },
-      outputPath: { type: 'string', description: 'Workspace-relative file path; defaults to <reportDir>/<scanId>.<ext>.' },
+      auditId: { type: 'string', description: '要导出的审计记录；省略则用最近一次' },
+      format: { type: 'string', enum: FORMATS, description: '报告格式（默认 markdown）' },
+      outputPath: { type: 'string', description: '工作区相对输出路径；默认 <reportDir>/<auditId>.<ext>' },
     },
     output: {
       schema: {
         type: 'object', additionalProperties: false,
         properties: {
-          path: { type: 'string', description: 'Workspace-relative path of the written report; absent when not writable' },
+          path: { type: 'string', description: '报告的工作区相对路径；不可写时省略' },
           written: { type: 'boolean', required: true },
           bytes: { type: 'integer' },
-          inline: { type: 'string', description: 'Markdown body when the workspace is not writable' },
+          inline: { type: 'string', description: '工作区不可写时的 Markdown 正文' },
           reason: { type: 'string' },
           summary: { type: 'object', required: true, additionalProperties: true },
         },
       },
       render: (_args, value) => {
         const v = /** @type {any} */ (value)
-        if (v.written) return [{ type: 'text', text: `Report written to ${v.path} (${v.bytes} bytes). Scan ${v.summary.scanId}: ${v.summary.findings} findings, ${v.summary.counts?.critical ?? 0} critical, ${v.summary.counts?.high ?? 0} high${v.summary.truncated ? ' · truncated at the size limit' : ''}.` }]
-        return [{ type: 'text', text: truncate(`The workspace is not writable (${v.reason ?? 'read-only'}); report follows inline.\n\n${v.inline ?? ''}`, OUTPUT_BUDGET) }]
+        if (v.written) return [{ type: 'text', text: `报告已写入 ${v.path}（${v.bytes} 字节）。审计记录 ${v.summary.auditId}：${v.summary.findings} 条漏洞，严重 ${v.summary.counts?.critical ?? 0}，高危 ${v.summary.counts?.high ?? 0}${v.summary.truncated ? ' · 已按大小上限截断' : ''}。` }]
+        return [{ type: 'text', text: truncate(`工作区不可写（${v.reason ?? '只读'}），报告正文如下：\n\n${v.inline ?? ''}`, OUTPUT_BUDGET) }]
       },
       presentationMeta: (_args, value) => {
         const v = /** @type {any} */ (value)
-        return lossless({ report: { path: v.path, written: v.written, bytes: v.bytes, format: _args.format ?? 'markdown' }, counts: v.summary?.counts, findings: v.summary?.findings, scanId: v.summary?.scanId })
+        return lossless({ report: { path: v.path, written: v.written, bytes: v.bytes, format: _args.format ?? 'markdown' }, counts: v.summary?.counts, findings: v.summary?.findings, auditId: v.summary?.auditId })
       },
     },
     async execute(args, exec) {
       const cwd = await cwdFor(exec)
-      const r = await service.report({ cwd, scanId: args.scanId, format: args.format ?? 'markdown', outputPath: args.outputPath })
+      const r = await service.report({ cwd, auditId: args.auditId, format: args.format ?? 'markdown', outputPath: args.outputPath })
       return lossless({ path: r.path, written: r.written, bytes: r.bytes, inline: r.inline, reason: r.reason, summary: r.summary })
     },
   })
 
-  const rules = defineTool({
-    name: 'audit_rules',
-    host: 'independent',
-    guidance: GUIDANCE,
-    description: 'List the loaded AuditLens rule packs, their sizes and any custom-rule loading errors, or reload custom rules from .audit-lens/rules after editing them.',
-    parameters: {
-      action: { type: 'string', enum: ['list', 'reload'], description: 'reload re-reads custom rules and the ignore file (default list).' },
-    },
-    output: {
-      schema: {
-        type: 'object', additionalProperties: false,
-        properties: {
-          rulesets: { type: 'array', required: true, items: { type: 'json' } },
-          count: { type: 'integer', required: true },
-          errors: { type: 'array', required: true, items: { type: 'string' } },
-          version: { type: 'string' },
-          customRulesDir: { type: 'string', description: 'Workspace directory scanned for custom rule files' },
-          storage: { type: 'object', additionalProperties: true, description: 'Where findings persist: degraded true means the storage domain was unavailable and JSON files under .audit-lens/db are used instead' },
-        },
-      },
-      render: (_args, value) => {
-        const v = /** @type {any} */ (value)
-        const storage = v.storage?.degraded ? `\nStorage: degraded — ${v.storage.error ?? 'storage domain unavailable'}; using ${v.storage.location}` : ''
-        return [{ type: 'text', text: truncate(`${v.count} rules loaded${v.version ? ` (set ${v.version})` : ''}: ${(v.rulesets ?? []).map(r => `${r.name} ${r.rules}`).join(', ')}.${v.errors?.length ? `\nErrors:\n- ${v.errors.join('\n- ')}` : ''}${storage}`, OUTPUT_BUDGET) }]
-      },
-    },
-    async execute(args, exec) {
-      const cwd = await cwdFor(exec)
-      if (args.action === 'reload') await service.reloadWorkspace(cwd)
-      return lossless(await service.rulesInfo(cwd))
-    },
-  })
-
-  return [scan, findings, triage, report, rules]
+  return [record, findings, triage, report]
 }
 
-/** Strip internal bookkeeping from a finding before it leaves the service. */
+/** 去掉内部记账字段后交给模型。 */
 function publicFinding(f) {
-  const { scanIds, createdAt, updatedAt, triageAuthor, suppressedBy, ...rest } = f
+  const { auditIds, createdAt, updatedAt, triageAuthor, ...rest } = f
   return lossless(rest)
 }
 
-/** Remove `undefined` properties recursively: tool values must be lossless JSON. */
+/** 递归移除 undefined：工具返回值必须是 lossless JSON。 */
 export function lossless(value) {
   if (Array.isArray(value)) return value.map(lossless)
   if (value && typeof value === 'object') {
